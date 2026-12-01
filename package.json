@@ -14,26 +14,28 @@
     "playwright",
     "playwright-reporter",
     "playwright-test",
+    "playwright-custom-reporter",
     "github-actions",
     "github-step-summary",
     "flaky-tests",
     "ci-cd",
+    "ci-summary",
     "sdet",
     "ai-debugging",
     "test-automation",
+    "test-reporter",
+    "qa-automation",
     "e2e-testing",
-    "typescript"
+    "typescript",
+    "zero-dependency"
   ],
-  "author": {
-    "name": "Md Salekin Newaz",
-    "url": "https://salekin-dev.vercel.app"
-  },
+  "author": "Md Salekin Newaz (https://salekin-dev.vercel.app)",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/salekinnewaz/playwright-summary-reporter.git"
   },
-  "homepage": "https://github.com/salekinnewaz/playwright-summary-reporter#readme",
+  "homepage": "https://salekin-dev.vercel.app",
   "bugs": {
     "url": "https://github.com/salekinnewaz/playwright-summary-reporter/issues"
   },

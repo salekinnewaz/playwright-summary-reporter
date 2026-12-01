@@ -240,10 +240,12 @@ Timeouts are still surfaced: as a `⏱️ Timeout` badge in the Failed Tests tab
 [![LinkedIn](https://img.shields.io/badge/LinkedIn-0A66C2?logo=linkedin&logoColor=white)](https://www.linkedin.com/in/md-salekin-newaz)
 [![GitHub](https://img.shields.io/badge/GitHub-181717?logo=github&logoColor=white)](https://github.com/salekinnewaz)
 [![Portfolio](https://img.shields.io/badge/Portfolio-000000?logo=vercel&logoColor=white)](https://salekin-dev.vercel.app)
+[![dev.to](https://img.shields.io/badge/dev.to-0A0A0A?logo=devdotto&logoColor=white)](https://dev.to/md_salekin_newaz)
 
 - LinkedIn: [Md Salekin Newaz](https://www.linkedin.com/in/md-salekin-newaz)
 - GitHub: [salekinnewaz](https://github.com/salekinnewaz)
 - Portfolio: [https://salekin-dev.vercel.app](https://salekin-dev.vercel.app)
+- Write-up: [Building a Zero-Dependency Playwright Summary Reporter](https://salekin-dev.vercel.app/blog/zero-dependency-playwright-summary-reporter) — why this reporter has no runtime dependencies, and what that decision cost
 
 ## Contributing
 
