@@ -103,8 +103,25 @@ examples/       # Runnable example Playwright config + specs
 - CI must be green — type-check, build, and unit tests all run on every PR.
 - Keep the diff focused; unrelated refactors make review harder.
 
-## Reporting Bugs
+## Releasing
 
+Releases are published by GitHub Actions. The npm token is stored as the
+`NPM_TOKEN` repository secret — it is never committed to the repo.
+
+To cut a release:
+
+```bash
+npm version patch        # or: minor / major
+git push origin main --follow-tags
+```
+
+Pushing the `v*` tag triggers `.github/workflows/publish.yml`, which
+verifies the tag matches the version in `package.json`, runs type-check,
+build and tests, then publishes to npm. A tag that does not match
+`package.json` fails the workflow rather than publishing a mismatched
+version.
+
+## Reporting Bugs
 Open an issue at
 [github.com/salekinnewaz/playwright-summary-reporter/issues](https://github.com/salekinnewaz/playwright-summary-reporter/issues).
 

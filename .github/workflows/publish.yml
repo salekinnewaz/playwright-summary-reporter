@@ -1,0 +1,71 @@
+name: Publish
+
+# Publishes to npm when a version tag is pushed.
+#
+# The npm token lives as the `NPM_TOKEN` repository secret. Tagging a
+# release is the only trigger, so a plain push to main never publishes.
+#
+# To cut a release:
+#   1. npm version patch    (or minor / major)
+#   2. git push origin main --follow-tags
+#
+# The version bump in package.json is what npm publishes — the tag is
+# just the signal, and the workflow verifies the two agree before it
+# uploads anything.
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    name: Publish to npm
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify the tag matches package.json
+        run: |
+          TAG_VERSION="${GITHUB_REF#refs/tags/v}"
+          PKG_VERSION="$(node -p "require('./package.json').version")"
+          if [ "$TAG_VERSION" != "$PKG_VERSION" ]; then
+            echo "::error::Tag $TAG_VERSION does not match package.json version $PKG_VERSION"
+            exit 1
+          fi
+          echo "Publishing $PKG_VERSION"
+
+      - name: Typecheck, build and test
+        run: |
+          npm run typecheck
+          npm run build
+          npm test
+
+      - name: Publish
+        # Provenance is published when the npm account supports it, but a
+        # provenance failure must not block the release — fall back to a
+        # plain publish and record why.
+        run: |
+          if npm publish --provenance --access public; then
+            echo "Published with provenance."
+          else
+            echo "::warning::Provenance publish failed; retrying without provenance."
+            npm publish --access public
+          fi
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
