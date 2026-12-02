@@ -67,18 +67,19 @@ jobs:
         # short-lived publish credential, so no long-lived token is
         # stored in the repository at all.
         #
-        # The publish falls back to the NPM_TOKEN secret when OIDC is
-        # unavailable, because a release that cannot be published is
-        # worse than a release published without provenance.
+        # The token path runs first. Trusted publishing only works once a
+        # Trusted Publisher is registered on npmjs.com for this repo and
+        # workflow file; until that exists, the OIDC exchange produces no
+        # credential and the registry answers "X@version is not in this
+        # registry" — a 404 that reads like a missing package but is an
+        # authentication failure. Once the Trusted Publisher is
+        # configured, the OIDC branch can be promoted to first place.
         run: |
-          if npm publish --provenance --access public; then
-            echo "Published with provenance."
-          elif [ -n "${NPM_TOKEN:-}" ]; then
-            echo "::warning::Trusted publishing failed; retrying with NPM_TOKEN."
+          if [ -n "${NPM_TOKEN:-}" ]; then
             npm publish --access public --token "${NPM_TOKEN}"
           else
-            echo "::error::Publish failed and no NPM_TOKEN is configured."
-            exit 1
+            echo "::warning::NPM_TOKEN is not configured; falling back to trusted publishing."
+            npm publish --provenance --access public
           fi
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
