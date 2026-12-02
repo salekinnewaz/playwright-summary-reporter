@@ -75,8 +75,8 @@ jobs:
         # authentication failure. Once the Trusted Publisher is
         # configured, the OIDC branch can be promoted to first place.
         run: |
-          if [ -n "${NPM_TOKEN:-}" ]; then
-            npm publish --access public --token "${NPM_TOKEN}"
+          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
+            npm publish --access public
           else
             echo "::warning::NPM_TOKEN is not configured; falling back to trusted publishing."
             npm publish --provenance --access public
