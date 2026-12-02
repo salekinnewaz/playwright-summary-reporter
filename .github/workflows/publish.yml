@@ -34,7 +34,13 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          # Node 24 ships npm 11, which is the version that implements
+          # trusted publishing's OIDC token exchange. Node 20 ships npm
+          # 10, which has no such exchange — the publish then goes out
+          # with no authenticated identity and the registry answers
+          # "X@version is not in this registry", which reads like a
+          # missing package but is really an auth failure.
+          node-version: 24
           registry-url: 'https://registry.npmjs.org'
 
       - name: Install dependencies
@@ -57,15 +63,22 @@ jobs:
           npm test
 
       - name: Publish
-        # Provenance is published when the npm account supports it, but a
-        # provenance failure must not block the release — fall back to a
-        # plain publish and record why.
+        # Trusted publishing: npm exchanges the job's OIDC identity for a
+        # short-lived publish credential, so no long-lived token is
+        # stored in the repository at all.
+        #
+        # The publish falls back to the NPM_TOKEN secret when OIDC is
+        # unavailable, because a release that cannot be published is
+        # worse than a release published without provenance.
         run: |
           if npm publish --provenance --access public; then
             echo "Published with provenance."
+          elif [ -n "${NPM_TOKEN:-}" ]; then
+            echo "::warning::Trusted publishing failed; retrying with NPM_TOKEN."
+            npm publish --access public --token "${NPM_TOKEN}"
           else
-            echo "::warning::Provenance publish failed; retrying without provenance."
-            npm publish --access public
+            echo "::error::Publish failed and no NPM_TOKEN is configured."
+            exit 1
           fi
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
