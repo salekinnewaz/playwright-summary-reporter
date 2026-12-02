@@ -2,8 +2,10 @@ name: Publish
 
 # Publishes to npm when a version tag is pushed.
 #
-# The npm token lives as the `NPM_TOKEN` repository secret. Tagging a
-# release is the only trigger, so a plain push to main never publishes.
+# The publish uses npm Trusted Publishing (OIDC): the job exchanges its
+# GitHub identity for a short-lived npm credential, so no long-lived
+# npm token is stored in this repository. Tagging a release is the only
+# trigger, so a plain push to main never publishes.
 #
 # To cut a release:
 #   1. npm version patch    (or minor / major)
@@ -34,11 +36,11 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          # Node 24 ships npm 11, which is the version that implements
-          # trusted publishing's OIDC token exchange. Node 20 ships npm
-          # 10, which has no such exchange — the publish then goes out
-          # with no authenticated identity and the registry answers
-          # "X@version is not in this registry", which reads like a
+          # Trusted publishing needs npm CLI >= 11.5.1 and Node >= 22.14.0.
+          # Node 24 ships npm 11, which implements the OIDC token exchange.
+          # Node 20 ships npm 10, which has no such exchange — the publish
+          # then goes out with no authenticated identity and the registry
+          # answers "X@version is not in this registry", which reads like a
           # missing package but is really an auth failure.
           node-version: 24
           registry-url: 'https://registry.npmjs.org'
@@ -67,19 +69,24 @@ jobs:
         # short-lived publish credential, so no long-lived token is
         # stored in the repository at all.
         #
-        # The token path runs first. Trusted publishing only works once a
-        # Trusted Publisher is registered on npmjs.com for this repo and
-        # workflow file; until that exists, the OIDC exchange produces no
-        # credential and the registry answers "X@version is not in this
-        # registry" — a 404 that reads like a missing package but is an
-        # authentication failure. Once the Trusted Publisher is
-        # configured, the OIDC branch can be promoted to first place.
+        # This is the only publish path that works. npm is withdrawing
+        # direct-publishing rights from 2FA-bypass granular tokens, so the
+        # long-lived NPM_TOKEN secret can no longer publish — the registry
+        # answers with a 404 that reads like a missing package but means
+        # "you do not have permission to access it". Trusted publishing
+        # requires a Trusted Publisher registered on npmjs.com for
+        # owner `md-salekin-newaz`, repo `playwright-summary-reporter`,
+        # workflow `publish.yml`.
+        #
+        # A missing Trusted Publisher makes the OIDC exchange yield no
+        # credential, and npm reports that as the same 404. So the failure
+        # is spelled out here rather than left to be misread.
         run: |
-          if [ -n "${NODE_AUTH_TOKEN:-}" ]; then
-            npm publish --access public
+          if npm publish --provenance --access public; then
+            echo "Published with provenance."
           else
-            echo "::warning::NPM_TOKEN is not configured; falling back to trusted publishing."
-            npm publish --provenance --access public
+            echo "::error::Publish failed. If this is a 404, the OIDC exchange produced no credential — check that a Trusted Publisher is registered on npmjs.com for owner 'md-salekin-newaz', repo 'playwright-summary-reporter', workflow 'publish.yml'."
+            exit 1
           fi
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
