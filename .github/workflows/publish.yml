@@ -43,7 +43,13 @@ jobs:
           # answers "X@version is not in this registry", which reads like a
           # missing package but is really an auth failure.
           node-version: 24
-          registry-url: 'https://registry.npmjs.org'
+          # `registry-url` is deliberately NOT set. setup-node writes
+          # `//registry.npmjs.org/:_authToken=${NODE_AUTH_TOKEN}` into the
+          # runner's .npmrc when it is, and npm treats the presence of that
+          # line as "token auth is configured" — it then skips the OIDC
+          # exchange and publishes anonymously, which the registry answers
+          # with E404. npm already defaults to registry.npmjs.org, so the
+          # line is unnecessary.
 
       - name: Install dependencies
         run: npm ci
@@ -81,6 +87,13 @@ jobs:
         # A missing Trusted Publisher makes the OIDC exchange yield no
         # credential, and npm reports that as the same 404. So the failure
         # is spelled out here rather than left to be misread.
+        #
+        # There is deliberately NO `env:` block here, and no NODE_AUTH_TOKEN
+        # anywhere in this job. npm only performs the OIDC exchange when no
+        # auth token is configured at all — setting NODE_AUTH_TOKEN to the
+        # old granular token makes npm use that token instead, skip OIDC,
+        # and fail with the same misleading 404. An empty value is not
+        # enough either: the variable has to be absent.
         run: |
           if npm publish --provenance --access public; then
             echo "Published with provenance."
@@ -88,5 +101,3 @@ jobs:
             echo "::error::Publish failed. If this is a 404, the OIDC exchange produced no credential — check that a Trusted Publisher is registered on npmjs.com for owner 'md-salekin-newaz', repo 'playwright-summary-reporter', workflow 'publish.yml'."
             exit 1
           fi
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
