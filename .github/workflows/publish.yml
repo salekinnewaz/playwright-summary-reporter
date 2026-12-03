@@ -101,3 +101,32 @@ jobs:
             echo "::error::Publish failed. If this is a 404, the OIDC exchange produced no credential — check that a Trusted Publisher is registered on npmjs.com for owner 'md-salekin-newaz', repo 'playwright-summary-reporter', workflow 'publish.yml'."
             exit 1
           fi
+
+      - name: Explain the OIDC outcome
+        # Runs only after a failed publish, and always succeeds. npm's
+        # OIDC module logs the reason at `verbose` level and swallows it,
+        # so the publish error alone never says whether the exchange was
+        # attempted, was rejected, or never ran. This surfaces it.
+        #
+        # The possible lines and what they mean:
+        #   "Skipped because incorrect permissions for id-token"
+        #       -> the job is missing `id-token: write`
+        #   "Skipped because no id_token available"
+        #       -> GitHub did not issue a token (see the line above)
+        #   "Failed token exchange request with body message: ..."
+        #       -> the exchange ran and npm rejected it. The body message
+        #          is the authoritative answer, and it names the missing
+        #          Trusted Publisher configuration.
+        #   "Successfully retrieved and set token"
+        #       -> OIDC worked; the 404 is a different problem.
+        if: failure()
+        run: |
+          echo "::group::npm OIDC diagnostics"
+          echo "npm version: $(npm --version)"
+          echo "node version: $(node --version)"
+          echo "ACTIONS_ID_TOKEN_REQUEST_URL set: ${ACTIONS_ID_TOKEN_REQUEST_URL:+yes}"
+          echo "ACTIONS_ID_TOKEN_REQUEST_TOKEN set: ${ACTIONS_ID_TOKEN_REQUEST_TOKEN:+yes}"
+          echo "NODE_AUTH_TOKEN set: ${NODE_AUTH_TOKEN:+yes}"
+          echo "--- npm log ---"
+          npm publish --dry-run --loglevel=verbose 2>&1 | grep -iE "oidc|token exchange|id_token|id-token" || echo "(no oidc lines)"
+          echo "::endgroup::"
