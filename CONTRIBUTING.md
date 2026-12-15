@@ -130,7 +130,7 @@ A good bug report includes:
 - The version of `playwright-summary-reporter` and `@playwright/test`
 - Your `playwright.config.ts` reporter configuration
 - A minimal reproduction (a failing spec is ideal)
-- The actual output vs. the expected output
+- The actual output and the expected output
 - Node.js version and OS
 
 For security issues, please follow [SECURITY.md](./SECURITY.md) instead.

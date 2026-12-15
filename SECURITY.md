@@ -21,7 +21,7 @@ Use the repository's private advisory form, which routes the report directly to 
 2. Click **Report a vulnerability**
 3. Describe the issue, the affected version, and the impact
 
-### Alternative: Public Issue
+### Fallback: Public Issue
 
 If you are unable to use the advisory form, open a regular issue at
 [github.com/salekinnewaz/playwright-summary-reporter/issues](https://github.com/salekinnewaz/playwright-summary-reporter/issues)
