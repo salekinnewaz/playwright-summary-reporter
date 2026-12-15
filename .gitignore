@@ -13,6 +13,7 @@ test-summary.md
 test-results/
 playwright-report/
 examples/test-summary.md
+examples/demo-suite/.artifacts/
 
 # npm pack artifacts
 *.tgz
