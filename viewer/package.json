@@ -1,0 +1,6 @@
+{
+  "name": "playwright-summary-reporter-viewer",
+  "private": true,
+  "type": "module",
+  "description": "Build-time only. Compiles the report viewer into dist/template/report.html; never published."
+}

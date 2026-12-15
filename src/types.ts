@@ -28,6 +28,88 @@ export interface SummaryReporterOptions {
   includeAiPrompt?: boolean;
   /** Wrap long sections in collapsible `<details>` accordions. Default: `false`. */
   collapsibleDetails?: boolean;
+
+  /* ---------------------------------------------------------------- v3 ---- */
+
+  /**
+   * Path of the single-file interactive HTML report.
+   * `false` disables the HTML output. Default: `'playwright-summary.html'`.
+   */
+  htmlOutputFile?: string | false;
+  /**
+   * Path of the persistent run-history file powering the History Diff,
+   * regression detection, 7-run sparks and quarantine candidates.
+   * `false` disables history. Default: `'.playwright-history.json'`.
+   */
+  historyFile?: string | false;
+  /**
+   * Directory to emit `shard-<current>-of-<total>.json` into for CI matrix
+   * runs. Falls back to `PLAYWRIGHT_SUMMARY_SHARD_DIR`.
+   */
+  shardOutputDir?: string;
+  /** Directory to read previously emitted shard files from when merging. */
+  shardInputDir?: string;
+  /** Render the Failure Clusters section. Default: `true`. */
+  groupFailuresByError?: boolean;
+  /** Render the per-shard summary. Default: `true`. */
+  includeShardSummary?: boolean;
+  /** Render the severity summary. Default: `true`. */
+  includeSeveritySummary?: boolean;
+  /** Open the HTML report in a browser after the run. Default: `'never'`. */
+  openHtmlReport?: 'never' | 'on-failure' | 'always';
+  /** Per-attachment inline cap. Default: 2 MiB. */
+  maxInlineAttachmentBytes?: number;
+  /** Total inline base64 budget across the whole report. Default: 15 MiB. */
+  maxTotalInlineBytes?: number;
+  /** Quality-gate thresholds. */
+  qualityGate?: {
+    maxBlockerFailures?: number;
+    minPassRate?: number;
+    maxFlakyTests?: number;
+    maxFlakyRate?: number;
+    maxFailedTests?: number;
+    failBuildOnBreach?: boolean;
+  };
+  /**
+   * Extra failure categories matched against the error message before the
+   * built-in classifier runs. First match wins.
+   */
+  failureCategories?: { name: string; match: RegExp | string }[];
+  /** Path to write the PR-comment Markdown body. Disabled when unset. */
+  prCommentFile?: string;
+  /** Path to write the Slack Block Kit JSON payload. Disabled when unset. */
+  slackPayloadFile?: string;
+  /**
+   * Known issues keyed by failure fingerprint. `muted: true` keeps a cluster
+   * out of the release verdict and the quality gate while still surfacing it.
+   */
+  knownIssues?: Record<string, { issueId?: string; issueUrl?: string; muted?: boolean; owner?: string }>;
+  /** Owner fallback patterns: owner name -> case-insensitive title substrings. */
+  owners?: Record<string, string[]>;
+  /** Number of runs retained in the history file. Default: `20`. */
+  historyLimit?: number;
+  /**
+   * Directory the run history lives in, used when `historyFile` is not set
+   * explicitly. The file is named `.playwright-history.json` inside it.
+   */
+  historyDir?: string;
+  /**
+   * Object form of the HTML options. When present it wins over the flat
+   * `htmlOutputFile` / `maxInlineAttachmentBytes` / `maxTotalInlineBytes`
+   * options, which remain supported for backward compatibility.
+   */
+  html?: {
+    /** Path of the single-file HTML report. `false` disables it. */
+    outputFile?: string | false;
+    /** Whether to inline attachments as data URLs. Default: `true`. */
+    embedAttachments?: boolean;
+    /** Per-attachment inline cap, in bytes. Default: 2 MiB. */
+    maxEmbedBytes?: number;
+    /** Initial theme of the report. Default: `'dark'`. */
+    theme?: 'dark' | 'light' | 'auto';
+  };
+  /** Initial theme of the HTML report. Default: `'dark'`. */
+  theme?: 'dark' | 'light' | 'auto';
 }
 
 /**
@@ -38,10 +120,36 @@ export interface SummaryReporterOptions {
 export type MarkdownSummaryOptions = SummaryReporterOptions;
 
 /** Fully resolved options — every field has a concrete value. */
-export type ResolvedOptions = Required<SummaryReporterOptions>;
+export type ResolvedOptions = Omit<
+  Required<SummaryReporterOptions>,
+  'prCommentFile' | 'slackPayloadFile' | 'qualityGate' | 'historyDir' | 'html' | 'theme'
+> & {
+  prCommentFile?: string;
+  slackPayloadFile?: string;
+  /** Resolved gate thresholds — `maxBlockerFailures` and `minPassRate` always set. */
+  qualityGate: {
+    maxBlockerFailures: number;
+    minPassRate: number;
+    maxFlakyTests?: number;
+    maxFlakyRate?: number;
+    maxFailedTests?: number;
+    failBuildOnBreach?: boolean;
+  };
+  /** Resolved history directory, or `''` when none was configured. */
+  historyDir: string;
+  /** Resolved HTML options. */
+  html: {
+    outputFile: string | false;
+    embedAttachments: boolean;
+    maxEmbedBytes: number;
+    theme: 'dark' | 'light' | 'auto';
+  };
+  /** Initial theme of the HTML report. */
+  theme: 'dark' | 'light' | 'auto';
+};
 
 /** The outcome of a single test, after all retries are accounted for. */
-export type TestOutcome = 'passed' | 'failed' | 'flaky' | 'skipped' | 'timedOut';
+export type TestOutcome = 'passed' | 'failed' | 'flaky' | 'skipped' | 'timedOut' | 'interrupted';
 
 /** Overall status of the test run. */
 export type RunStatus = 'PASSED' | 'FAILED' | 'TIMEDOUT' | 'INTERRUPTED';
@@ -87,7 +195,49 @@ export interface FailureCategoryMeta {
   label: string;
 }
 
-/** A single recorded test result. */
+/** How seriously a failure should be treated. */
+export type Severity = 'blocker' | 'critical' | 'normal' | 'minor' | 'trivial';
+
+/** The native Playwright taxonomy resolved for a test. */
+export interface TestTaxonomy {
+  epic: string;
+  feature: string;
+  story: string;
+  severity: Severity;
+  owner: string;
+  issue?: string;
+  /** Annotation of type `known-issue`, when present. */
+  knownIssue?: string;
+}
+
+/** One step inside a test attempt. */
+export interface TestStep {
+  title: string;
+  category: string;
+  durationMs: number;
+  /** Milliseconds from the start of the attempt. */
+  offsetMs: number;
+  status: 'passed' | 'failed' | 'skipped' | 'timedOut';
+  error?: string;
+  /** Nesting depth, `0` for a top-level step. */
+  depth: number;
+  steps: TestStep[];
+}
+
+/** Source lines around an error location. */
+export interface SourceSnippet {
+  file: string;
+  /** The line the error points at. */
+  line: number;
+  lines: { number: number; text: string; isError: boolean }[];
+}
+
+/**
+ * A single recorded test result.
+ *
+ * The first eight fields are the v2 shape and are always present. Everything
+ * after them is v3 enrichment collected from the real Playwright result.
+ */
 export interface TestRecord {
   title: string;
   project: string;
@@ -99,9 +249,464 @@ export interface TestRecord {
   error?: string;
   /** Deterministically derived failure classification. Only set for failures. */
   category?: FailureCategory;
+
+  /* ---------------------------------------------------------------- v3 ---- */
+
+  /** Stable identity used for history diffing. */
+  testId: string;
+  /** Project-qualified title, unique within a run. */
+  fullTitle: string;
+  /** Zero-based Playwright worker index. */
+  workerIndex: number;
+  /** Worker process id, when the reporter could resolve it. */
+  workerPid?: number;
+  /** `Date.now()` when the first attempt started. */
+  startTime: number;
+  /** Wall-clock duration of every attempt, summed. */
+  totalDurationMs: number;
+  /** Per-attempt detail, oldest first. */
+  attempts: TestAttempt[];
+  /** Raw error stack, ANSI-stripped and redacted. */
+  errorStack?: string;
+  /** The `expected` half of an assertion diff, when parseable. */
+  errorExpected?: string;
+  /** The `received` half of an assertion diff, when parseable. */
+  errorReceived?: string;
+  /** ±3 source lines around `error.location`. */
+  snippet?: SourceSnippet;
+  /** Console output captured from the final attempt, redacted. */
+  stdout: string;
+  stderr: string;
+  /** Attachments, inlined up to the configured byte budgets. */
+  attachments: Attachment[];
+  /** Expected/actual/diff triple, when the test attached one. */
+  visualDiff?: { expected?: Attachment; actual?: Attachment; diff?: Attachment };
+  /** Network requests observed during the test. */
+  network: NetworkEntry[];
+  /** Playwright tags (`@smoke`, `@severity:blocker`, …). */
+  tags: string[];
+  /** User annotations (`test.info().annotations`). */
+  annotations: { type: string; description?: string }[];
+  /** Native taxonomy resolved from tags + annotations. */
+  taxonomy: TestTaxonomy;
+  /** Derived severity — a shortcut for `taxonomy.severity`. */
+  severity: Severity;
+  /** Owner — a shortcut for `taxonomy.owner`. */
+  owner: string;
+  /** `FP-XXXX` root-cause fingerprint. Only set for failures. */
+  fingerprint?: string;
+  /** The category name that fed the fingerprint (built-in or custom). */
+  categoryName?: string;
+  /** Copy-ready `npx playwright test <file>:<line> --project=<p>` command. */
+  rerunCommand: string;
+  /** Per-test history signal derived from `.playwright-history.json`. */
+  history?: TestHistorySignal;
 }
 
-/** Everything the formatter needs to render a report. */
+/** One execution attempt of a test. */
+export interface TestAttempt {
+  retry: number;
+  status: string;
+  durationMs: number;
+  startTime: number;
+  error?: string;
+  steps: TestStep[];
+  /** Attachments produced by this attempt only. */
+  attachments: Attachment[];
+}
+
+/** A file attached to a test result. */
+export interface Attachment {
+  name: string;
+  contentType: string;
+  /** `omitted` when over the inline budget, `absent` when unreadable. */
+  kind: 'text' | 'image' | 'video' | 'trace' | 'binary' | 'omitted' | 'absent';
+  /** Bytes on disk, when known. */
+  sizeBytes?: number;
+  /** UTF-8 preview for text, a data URL for inlined images. Redacted. */
+  preview?: string;
+  /** POSIX path relative to the HTML output directory. */
+  path?: string;
+  /** Human readable size label, e.g. `1.4 MB`. */
+  sizeLabel: string;
+  /** Why the content is missing. */
+  note?: string;
+}
+
+/** A network request recorded for a test. */
+export interface NetworkEntry {
+  method: string;
+  url: string;
+  status?: number;
+  durationMs?: number;
+  failure?: string;
+}
+
+/** The compact per-test outcome stored in history. */
+export type HistoryOutcome = 'passed' | 'failed' | 'flaky' | 'skipped';
+
+/** A single test's entry in the persistent history file. */
+export interface HistoryTestEntry {
+  outcome: HistoryOutcome;
+  durationMs: number;
+  fingerprint?: string;
+}
+
+/** One historical run. */
+export interface HistoryRun {
+  /** Monotonic run number within this history file. */
+  runNumber: number;
+  /** ISO timestamp of the run. */
+  timestamp: string;
+  branch?: string;
+  commit?: string;
+  /** Pass rate as an unrounded float, so deltas can be computed honestly. */
+  passRate: number;
+  passed: number;
+  failed: number;
+  flaky: number;
+  skipped: number;
+  total: number;
+  durationMs: number;
+  tests: Record<string, HistoryTestEntry>;
+}
+
+/** The persistent history file shape. */
+export interface HistoryFile {
+  version: 1;
+  runs: HistoryRun[];
+}
+
+/** How a test's status changed relative to the previous run. */
+export type RegressionStatus = 'new-failure' | 'known-failure' | 'newly-fixed' | 'stable';
+
+/** Everything the reporter derives about one test from the history file. */
+export interface TestHistorySignal {
+  testId: string;
+  /** Outcomes of the last 7 runs, oldest first. */
+  last7Outcomes: HistoryOutcome[];
+  /** The last 10 runs, oldest first. */
+  last10Runs: { runNumber: number; outcome: HistoryOutcome; durationMs: number }[];
+  /** Median duration across the last 5 runs. `0` when unknown. */
+  medianDurationMs: number;
+  regressionStatus: RegressionStatus;
+  /** The first run number in which this test failed. */
+  firstFailingRun?: number;
+  /** Percentage change against the 5-run median. */
+  durationDeltaPct: number;
+  /** True when `durationDeltaPct >= 20` and the absolute delta is `>= 1000ms`. */
+  isSlower: boolean;
+  /** How many of the last 7 runs this test was flaky in. */
+  flakyRuns: number;
+}
+
+/** A cluster of failures sharing one root-cause fingerprint. */
+export interface FailureCluster {
+  fingerprint: string;
+  category: string;
+  /** Normalised error message — the cluster's canonical signature. */
+  signature: string;
+  /** A representative raw error, redacted. */
+  sampleError: string;
+  count: number;
+  /** Test ids in this cluster. */
+  tests: string[];
+  /** Human readable test titles. */
+  titles: string[];
+  projects: string[];
+  files: string[];
+  severity: Severity;
+  owner: string;
+  knownIssue?: { issueId?: string; issueUrl?: string; muted?: boolean; owner?: string };
+  /** True when no previous run contained this fingerprint. */
+  isNew: boolean;
+  /** The first run number this fingerprint was seen in. */
+  firstSeenRun?: number;
+  /** Exact per-project rerun command for every test in the cluster. */
+  rerunCommand: string;
+  /** Stable deep link into the HTML report. */
+  deepLink: string;
+}
+
+/** A single bar inside a worker lane. */
+export interface TimelineSegment {
+  kind: 'test' | 'setup-teardown';
+  testId?: string;
+  label: string;
+  startOffsetMs: number;
+  durationMs: number;
+  outcome?: TestOutcome;
+}
+
+/** One worker's lane in the Worker Timeline Gantt. */
+export interface TimelineLane {
+  workerIndex: number;
+  workerPid?: number;
+  shardIndex: number;
+  /** Milliseconds from the start of the run. */
+  startOffsetMs: number;
+  durationMs: number;
+  testsMs: number;
+  /** Hatched segment: worker boot + teardown, reconciling tests to wall time. */
+  setupTeardownMs: number;
+  segments: TimelineSegment[];
+}
+
+/** One CI shard of a matrix run. */
+export interface ShardSummary {
+  index: number;
+  total: number;
+  durationMs: number;
+  passed: number;
+  failed: number;
+  flaky: number;
+  skipped: number;
+  totalTests: number;
+  /** Raw metadata surfaced in the Raw Shard Metadata table. */
+  meta: {
+    branch?: string;
+    commit?: string;
+    ci?: string;
+    workers: number;
+    startedAt: string;
+  };
+}
+
+/** Per-epic health. */
+export interface EpicHealth {
+  name: string;
+  total: number;
+  passed: number;
+  failed: number;
+  flaky: number;
+  skipped: number;
+  /** Unrounded pass rate, formatted to one decimal at the edge. */
+  passRate: number;
+  features: FeatureHealth[];
+}
+
+/** Per-feature health, nested under an epic. */
+export interface FeatureHealth {
+  name: string;
+  total: number;
+  passed: number;
+  failed: number;
+  flaky: number;
+  skipped: number;
+  passRate: number;
+  stories: StoryHealth[];
+}
+
+/** Per-story health, nested under a feature. */
+export interface StoryHealth {
+  name: string;
+  total: number;
+  passed: number;
+  failed: number;
+  flaky: number;
+  skipped: number;
+  passRate: number;
+}
+
+/** Per-severity risk card. */
+export interface SeverityRisk {
+  severity: Severity;
+  total: number;
+  failed: number;
+  flaky: number;
+  /** Unmuted failures at this severity. */
+  open: number;
+}
+
+/** Per-owner workload. */
+export interface OwnerLoad {
+  owner: string;
+  total: number;
+  failed: number;
+  flaky: number;
+  /** Unmuted clusters attributed to this owner. */
+  openClusters: number;
+  blockers: number;
+}
+
+/** A test that should probably be quarantined. */
+export interface QuarantineCandidate {
+  testId: string;
+  title: string;
+  project: string;
+  file: string;
+  line: number;
+  /** How many of the last 7 runs this test was flaky in. */
+  flakyRuns: number;
+  /** How many runs the window contained. */
+  windowRuns: number;
+  /** Copy-ready `test.fixme(...)` snippet. */
+  fixmeSnippet: string;
+}
+
+/** The History Diff section. */
+export interface HistoryDiff {
+  /** Whether a previous run was available to diff against. */
+  available: boolean;
+  previousRunNumber?: number;
+  previousPassRate?: number;
+  /** Unrounded `current - previous`, in percentage points. */
+  passRateDelta?: number;
+  newFailures: TestRecord[];
+  stillFailing: TestRecord[];
+  newlyFixed: TestRecord[];
+  slower: TestRecord[];
+  /** Present only when flaky tests grew — always a delta, never an absolute. */
+  flakier?: { delta: number; previous: number; current: number; previousRunNumber: number };
+}
+
+/** Where the run happened. */
+export interface RunContext {
+  runNumber: number;
+  branch?: string;
+  commit?: string;
+  /** Short commit, for the copyable chip. */
+  shortCommit?: string;
+  ci?: string;
+  shards: { index: number; total: number };
+  timestamp: string;
+  /** Whether the run was merged from parallel CI shards. */
+  merged: boolean;
+}
+
+/** Environment metadata shown in the report header. */
+export interface RunEnvironment {
+  node: string;
+  platform: string;
+  osRelease: string;
+  playwright: string;
+  ci?: string;
+  baseUrl?: string;
+  workers: number;
+  projects: string[];
+}
+
+/** The complete payload handed to the HTML viewer. */
+export interface SummaryReport {
+  /** Schema version of this payload. */
+  version: 3;
+  title: string;
+  status: RunStatus;
+  stats: {
+    total: number;
+    passed: number;
+    failed: number;
+    flaky: number;
+    skipped: number;
+    timedOut: number;
+    /** Sub-count of `failed`: tests Playwright interrupted mid-flight. */
+    interrupted: number;
+    /**
+     * Tests Playwright planned to run but never produced a result for — an
+     * interrupted run, or a `maxFailures` bail-out. Shown, never silently
+     * dropped, and never part of the pass-rate denominator.
+     */
+    notRun: number;
+    /** Unrounded pass rate. */
+    passRate: number;
+    /** Unrounded flaky rate, in percent. */
+    flakyRatePct: number;
+    /**
+     * Wall time of the run, clamped so it is never shorter than the slowest
+     * shard. Every surface renders this value — there is deliberately no
+     * second, unclamped duration for a reader to trip over.
+     */
+    durationMs: number;
+    /** Alias of {@link durationMs}, kept for payload compatibility. */
+    wallTimeMs: number;
+    /** Sum of every attempt's duration — the CPU time the shards bought. */
+    totalCpuMs: number;
+  };
+  tests: TestRecord[];
+  projects: ProjectStats[];
+  clusters: FailureCluster[];
+  verdict: ReleaseVerdictData;
+  readiness: ReadinessScoreData;
+  qualityGate: QualityGateData;
+  diff: HistoryDiff;
+  quarantine: QuarantineCandidate[];
+  timeline: TimelineLane[];
+  shards: ShardSummary[];
+  epics: EpicHealth[];
+  severities: SeverityRisk[];
+  owners: OwnerLoad[];
+  /** Errors Playwright raised outside any test (`onError`), redacted. */
+  globalErrors: string[];
+  /** Tests that were planned but never ran, so they can be listed. */
+  notRunTests: NotRunTest[];
+  context: RunContext;
+  environment: RunEnvironment;
+  /** Retained history runs, oldest first. */
+  history: HistoryRun[];
+  options: {
+    showFailedTests: boolean;
+    showFlakyTests: boolean;
+    showSlowestTests: number;
+    includeProjectBreakdown: boolean;
+    includeShardSummary: boolean;
+    includeSeveritySummary: boolean;
+    groupFailuresByError: boolean;
+    includeAiPrompt: boolean;
+    includeRerunCommand: boolean;
+    includeChart: boolean;
+    collapsibleDetails: boolean;
+    qualityGate: QualityGateThresholdsData;
+    failureCategories: { name: string; pattern: string }[];
+    theme: 'dark' | 'light' | 'auto';
+  };
+}
+
+/** A test Playwright planned to run but never produced a result for. */
+export interface NotRunTest {
+  testId: string;
+  title: string;
+  project: string;
+  file: string;
+  line: number;
+  /** Copy-ready rerun command for this single test. */
+  rerunCommand: string;
+}
+
+/** Serialisable verdict shape. */
+export interface ReleaseVerdictData {
+  verdict: 'SHIP IT' | 'HOLD RELEASE';
+  isReleaseSafe: boolean;
+  headline: string;
+  subline?: string;
+  unmutedClusters: number;
+  mutedClusters: number;
+}
+
+/** Serialisable readiness shape. */
+export interface ReadinessScoreData {
+  score: number;
+  grade: 'Ready' | 'Caution' | 'Hold';
+  factors: { id: string; label: string; impact: number; detail: string }[];
+}
+
+/** Serialisable quality-gate shape. */
+export interface QualityGateData {
+  passed: boolean;
+  checks: { id: string; label: string; passed: boolean; expectation: string; actual: string }[];
+  thresholds: QualityGateThresholdsData;
+}
+
+/** Serialisable gate thresholds. */
+export interface QualityGateThresholdsData {
+  maxBlockerFailures: number;
+  minPassRate: number;
+  maxFlakyTests?: number;
+  maxFlakyRate?: number;
+  maxFailedTests?: number;
+  failBuildOnBreach?: boolean;
+}
+
+/** Everything the v2 Markdown formatter needs to render a report. */
 export interface SummaryData {
   title: string;
   status: RunStatus;

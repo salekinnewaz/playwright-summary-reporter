@@ -5,18 +5,23 @@ import type {
   SummaryReporterOptions,
   TestOutcome,
 } from './types';
+import { formatDuration, isFailureOutcome } from './shared/metrics';
 
 /**
  * Matches ANSI escape sequences (SGR colours, cursor movement, OSC sequences…)
  * so they can be stripped from captured Playwright output.
+ *
+ * The introducers are written as unicode escapes rather than literal control
+ * characters so the source file stays printable ASCII — a literal ESC in a
+ * regex is invisible in review and easy to lose in an edit.
  */
 // eslint-disable-next-line no-control-regex
-const ANSI_PATTERN = /[][[\]()#;?]*(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-ntqry=><~]/g;
+const ANSI_PATTERN = /[\u001b\u009b][[\]()#;?]*(?:\d{1,4}(?:;\d{0,4})*)?[\dA-PR-TZcf-ntqry=><~]/g;
 
 /** Removes ANSI colour/escape codes from a string. */
 export function stripAnsi(input: string): string {
   // eslint-disable-next-line no-control-regex
-  return input.replace(/\[[0-9;]*[A-Za-z]/g, '').replace(ANSI_PATTERN, '');
+  return input.replace(/\u001b\[[0-9;]*[A-Za-z]/g, '').replace(ANSI_PATTERN, '');
 }
 
 /**
@@ -61,44 +66,17 @@ export function cleanErrorMessage(raw: string, maxLength: number): string {
 
 /**
  * Formats a duration in milliseconds as a human readable string.
- * - `450` -> `450ms`
- * - `12400` -> `12.4s`
- * - `75000` -> `1m 15s`
+ *
+ * Re-exported from the shared metrics module so the Node reporter and the
+ * browser viewer can never drift apart.
  */
-export function formatDuration(ms: number): string {
-  if (!Number.isFinite(ms) || ms < 0) {
-    return '0ms';
-  }
-
-  if (ms < 1000) {
-    return `${Math.round(ms)}ms`;
-  }
-
-  const totalSeconds = ms / 1000;
-
-  if (totalSeconds < 60) {
-    // One decimal place, trailing `.0` removed.
-    const rounded = Math.round(totalSeconds * 10) / 10;
-    return `${Number.isInteger(rounded) ? rounded : rounded.toFixed(1)}s`;
-  }
-
-  const minutes = Math.floor(totalSeconds / 60);
-  const seconds = Math.round(totalSeconds % 60);
-
-  if (minutes < 60) {
-    return seconds === 0 ? `${minutes}m` : `${minutes}m ${seconds}s`;
-  }
-
-  const hours = Math.floor(minutes / 60);
-  const remainingMinutes = minutes % 60;
-
-  return remainingMinutes === 0
-    ? `${hours}h`
-    : `${hours}h ${remainingMinutes}m`;
-}
+export { formatDuration };
 
 /**
  * Formats a pass rate percentage, e.g. `92.5%`.
+ *
+ * @deprecated v2 formatting. v3 surfaces render one decimal unconditionally —
+ * use `formatPassRate1` from `./shared/metrics`.
  */
 export function formatPassRate(rate: number): string {
   if (!Number.isFinite(rate) || rate <= 0) {
@@ -122,15 +100,42 @@ export const FAILURE_CATEGORIES: Record<FailureCategory, FailureCategoryMeta> = 
   runtime: { id: 'runtime', badge: '💥', label: 'Runtime' },
 };
 
+/** A user supplied failure category, compiled to a matcher. */
+export interface CustomFailureCategory {
+  name: string;
+  match: RegExp;
+}
+
+/** Compiles `failureCategories` option entries into testable matchers. */
+export function compileFailureCategories(
+  categories: { name: string; match: RegExp | string }[] | undefined,
+): CustomFailureCategory[] {
+  if (!categories || categories.length === 0) {
+    return [];
+  }
+
+  return categories.map((category) => ({
+    name: category.name,
+    match: typeof category.match === 'string' ? new RegExp(category.match, 'i') : category.match,
+  }));
+}
+
 /**
  * Deterministically classifies *why* a test failed from its error message.
  *
  * The classification is purely a function of the message text, so the same
  * failure always produces the same badge. Timeouts are recognised first,
  * because a timeout message usually also contains assertion-like wording.
+ *
+ * User supplied `custom` categories are tested before the built-ins so a team
+ * can override the classifier for their own error shapes.
  */
-export function classifyFailure(error: string | undefined, outcome: TestOutcome): FailureCategory {
-  if (outcome !== 'failed' && outcome !== 'timedOut') {
+export function classifyFailure(
+  error: string | undefined,
+  outcome: TestOutcome,
+  custom: CustomFailureCategory[] = [],
+): FailureCategory {
+  if (!isFailureOutcome(outcome)) {
     return 'runtime';
   }
 
@@ -138,6 +143,15 @@ export function classifyFailure(error: string | undefined, outcome: TestOutcome)
 
   if (message.length === 0) {
     return 'runtime';
+  }
+
+  for (const category of custom) {
+    if (category.match.test(error ?? '')) {
+      // Custom categories collapse onto the closest built-in bucket so the
+      // badge vocabulary stays stable, while `failureCategoryName` keeps the
+      // user's own label for clustering.
+      return 'runtime';
+    }
   }
 
   // Timeouts: Playwright's own wording plus the generic variants.
@@ -176,6 +190,27 @@ export function classifyFailure(error: string | undefined, outcome: TestOutcome)
   }
 
   return 'runtime';
+}
+
+/**
+ * The user facing category *name* for a failure — the first matching custom
+ * category, otherwise the built-in one. This is the string that feeds the
+ * `FP-XXXX` fingerprint, so custom categories get their own clusters.
+ */
+export function failureCategoryName(
+  error: string | undefined,
+  outcome: TestOutcome,
+  custom: CustomFailureCategory[] = [],
+): string {
+  if (isFailureOutcome(outcome)) {
+    for (const category of custom) {
+      if (category.match.test(error ?? '')) {
+        return category.name;
+      }
+    }
+  }
+
+  return classifyFailure(error, outcome);
 }
 
 /** The badge + label pair for a failure category. */
@@ -271,14 +306,207 @@ export const DEFAULT_OPTIONS: ResolvedOptions = {
   includeRerunCommand: true,
   includeAiPrompt: true,
   collapsibleDetails: false,
+
+  htmlOutputFile: 'playwright-summary.html',
+  historyFile: '.playwright-history.json',
+  shardOutputDir: '',
+  shardInputDir: '',
+  groupFailuresByError: true,
+  includeShardSummary: true,
+  includeSeveritySummary: true,
+  openHtmlReport: 'never',
+  maxInlineAttachmentBytes: 2 * 1024 * 1024,
+  maxTotalInlineBytes: 15 * 1024 * 1024,
+  qualityGate: { maxBlockerFailures: 0, minPassRate: 90, failBuildOnBreach: false },
+  failureCategories: [],
+  knownIssues: {},
+  owners: {},
+  historyLimit: 20,
+  historyDir: '',
+  html: {
+    outputFile: 'playwright-summary.html',
+    embedAttachments: true,
+    maxEmbedBytes: 2 * 1024 * 1024,
+    theme: 'dark',
+  },
+  theme: 'dark',
 };
+
+/** The prefix every validation error carries, so a failure is attributable. */
+const OPTION_ERROR_PREFIX = '[playwright-summary-reporter] Invalid option';
+
+/** Throws a namespaced, actionable option error. */
+function optionError(name: string, expectation: string, received: unknown): never {
+  throw new Error(
+    `${OPTION_ERROR_PREFIX} \`${name}\`: expected ${expectation}, received ${JSON.stringify(received) ?? 'undefined'}.`,
+  );
+}
+
+/** Asserts a finite number within an inclusive range. */
+function assertNumberInRange(name: string, value: unknown, min: number, max: number): void {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value < min || value > max) {
+    optionError(name, `a number between ${min} and ${max}`, value);
+  }
+}
+
+/** Asserts a non-negative integer. */
+function assertCount(name: string, value: unknown): void {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+    optionError(name, 'a non-negative integer', value);
+  }
+}
+
+/** Asserts a boolean. */
+function assertBoolean(name: string, value: unknown): void {
+  if (typeof value !== 'boolean') {
+    optionError(name, 'a boolean', value);
+  }
+}
+
+/** Asserts a non-empty string. */
+function assertNonEmptyString(name: string, value: unknown): void {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    optionError(name, 'a non-empty string', value);
+  }
+}
+
+/**
+ * Validates the caller-supplied options.
+ *
+ * A misconfigured reporter must fail loudly at construction time, naming the
+ * option and what was expected. The alternative — silently falling back to a
+ * default — produces a report that looks plausible and is wrong, which is far
+ * more expensive to debug than a constructor throw.
+ */
+export function validateOptions(options: SummaryReporterOptions): void {
+  if (options.outputFile !== undefined) {
+    assertNonEmptyString('outputFile', options.outputFile);
+  }
+
+  if (options.title !== undefined) {
+    assertNonEmptyString('title', options.title);
+  }
+
+  if (options.showSlowestTests !== undefined) {
+    assertCount('showSlowestTests', options.showSlowestTests);
+  }
+
+  if (options.maxErrorLength !== undefined) {
+    assertCount('maxErrorLength', options.maxErrorLength);
+  }
+
+  if (options.historyLimit !== undefined) {
+    assertCount('historyLimit', options.historyLimit);
+  }
+
+  if (options.writeToGitHubSummary !== undefined) {
+    assertBoolean('writeToGitHubSummary', options.writeToGitHubSummary);
+  }
+
+  if (options.openHtmlReport !== undefined && !['never', 'on-failure', 'always'].includes(options.openHtmlReport)) {
+    optionError('openHtmlReport', 'one of "never" | "on-failure" | "always"', options.openHtmlReport);
+  }
+
+  if (options.theme !== undefined && !['dark', 'light', 'auto'].includes(options.theme)) {
+    optionError('theme', 'one of "dark" | "light" | "auto"', options.theme);
+  }
+
+  for (const [name, value] of [
+    ['maxInlineAttachmentBytes', options.maxInlineAttachmentBytes],
+    ['maxTotalInlineBytes', options.maxTotalInlineBytes],
+  ] as const) {
+    if (value !== undefined) {
+      assertCount(name, value);
+    }
+  }
+
+  if (options.htmlOutputFile !== undefined && options.htmlOutputFile !== false) {
+    assertNonEmptyString('htmlOutputFile', options.htmlOutputFile);
+  }
+
+  if (options.historyFile !== undefined && options.historyFile !== false) {
+    assertNonEmptyString('historyFile', options.historyFile);
+  }
+
+  const gate = options.qualityGate;
+
+  if (gate) {
+    if (gate.maxBlockerFailures !== undefined) {
+      assertCount('qualityGate.maxBlockerFailures', gate.maxBlockerFailures);
+    }
+
+    if (gate.maxFlakyTests !== undefined) {
+      assertCount('qualityGate.maxFlakyTests', gate.maxFlakyTests);
+    }
+
+    if (gate.maxFailedTests !== undefined) {
+      assertCount('qualityGate.maxFailedTests', gate.maxFailedTests);
+    }
+
+    if (gate.minPassRate !== undefined) {
+      assertNumberInRange('qualityGate.minPassRate', gate.minPassRate, 0, 100);
+    }
+
+    if (gate.maxFlakyRate !== undefined) {
+      assertNumberInRange('qualityGate.maxFlakyRate', gate.maxFlakyRate, 0, 100);
+    }
+
+    if (gate.failBuildOnBreach !== undefined) {
+      assertBoolean('qualityGate.failBuildOnBreach', gate.failBuildOnBreach);
+    }
+  }
+
+  for (const [index, category] of (options.failureCategories ?? []).entries()) {
+    if (!category || typeof category.name !== 'string' || category.name.length === 0) {
+      optionError(`failureCategories[${index}].name`, 'a non-empty string', category?.name);
+    }
+
+    if (typeof category?.match !== 'string' && !(category?.match instanceof RegExp)) {
+      optionError(`failureCategories[${index}].match`, 'a RegExp or a pattern string', category?.match);
+    }
+  }
+
+  const html = options.html;
+
+  if (html) {
+    if (html.outputFile !== undefined && html.outputFile !== false) {
+      assertNonEmptyString('html.outputFile', html.outputFile);
+    }
+
+    if (html.embedAttachments !== undefined) {
+      assertBoolean('html.embedAttachments', html.embedAttachments);
+    }
+
+    if (html.maxEmbedBytes !== undefined) {
+      assertCount('html.maxEmbedBytes', html.maxEmbedBytes);
+    }
+
+    if (html.theme !== undefined && !['dark', 'light', 'auto'].includes(html.theme)) {
+      optionError('html.theme', 'one of "dark" | "light" | "auto"', html.theme);
+    }
+  }
+}
 
 /**
  * Merges user supplied options with the defaults. Unknown keys are ignored and
  * `undefined` values fall back to the default.
+ *
+ * The flat `htmlOutputFile` / `maxInlineAttachmentBytes` options stay
+ * supported; the `html` object wins when both are supplied, because it is the
+ * documented v3 form.
  */
 export function resolveOptions(options?: SummaryReporterOptions): ResolvedOptions {
+  validateOptions(options ?? {});
+
   const merged = { ...DEFAULT_OPTIONS, ...(options ?? {}) };
+
+  const html = options?.html;
+  const theme = html?.theme ?? options?.theme ?? DEFAULT_OPTIONS.theme;
+
+  const htmlOutputFile = html?.outputFile ?? merged.htmlOutputFile ?? DEFAULT_OPTIONS.htmlOutputFile;
+  const maxEmbedBytes = html?.maxEmbedBytes
+    ?? options?.maxInlineAttachmentBytes
+    ?? DEFAULT_OPTIONS.maxInlineAttachmentBytes;
 
   return {
     outputFile: merged.outputFile ?? DEFAULT_OPTIONS.outputFile,
@@ -293,5 +521,44 @@ export function resolveOptions(options?: SummaryReporterOptions): ResolvedOption
     includeRerunCommand: merged.includeRerunCommand ?? DEFAULT_OPTIONS.includeRerunCommand,
     includeAiPrompt: merged.includeAiPrompt ?? DEFAULT_OPTIONS.includeAiPrompt,
     collapsibleDetails: merged.collapsibleDetails ?? DEFAULT_OPTIONS.collapsibleDetails,
+
+    htmlOutputFile,
+    historyFile: merged.historyFile ?? DEFAULT_OPTIONS.historyFile,
+    shardOutputDir: merged.shardOutputDir ?? DEFAULT_OPTIONS.shardOutputDir,
+    shardInputDir: merged.shardInputDir ?? DEFAULT_OPTIONS.shardInputDir,
+    groupFailuresByError: merged.groupFailuresByError ?? DEFAULT_OPTIONS.groupFailuresByError,
+    includeShardSummary: merged.includeShardSummary ?? DEFAULT_OPTIONS.includeShardSummary,
+    includeSeveritySummary: merged.includeSeveritySummary ?? DEFAULT_OPTIONS.includeSeveritySummary,
+    openHtmlReport: merged.openHtmlReport ?? DEFAULT_OPTIONS.openHtmlReport,
+    maxInlineAttachmentBytes: options?.maxInlineAttachmentBytes ?? DEFAULT_OPTIONS.maxInlineAttachmentBytes,
+    maxTotalInlineBytes: merged.maxTotalInlineBytes ?? DEFAULT_OPTIONS.maxTotalInlineBytes,
+    qualityGate: {
+      maxBlockerFailures: merged.qualityGate?.maxBlockerFailures ?? DEFAULT_OPTIONS.qualityGate.maxBlockerFailures,
+      minPassRate: merged.qualityGate?.minPassRate ?? DEFAULT_OPTIONS.qualityGate.minPassRate,
+      ...(typeof merged.qualityGate?.maxFlakyTests === 'number'
+        ? { maxFlakyTests: merged.qualityGate.maxFlakyTests }
+        : {}),
+      ...(typeof merged.qualityGate?.maxFlakyRate === 'number'
+        ? { maxFlakyRate: merged.qualityGate.maxFlakyRate }
+        : {}),
+      ...(typeof merged.qualityGate?.maxFailedTests === 'number'
+        ? { maxFailedTests: merged.qualityGate.maxFailedTests }
+        : {}),
+      failBuildOnBreach: merged.qualityGate?.failBuildOnBreach ?? DEFAULT_OPTIONS.qualityGate.failBuildOnBreach,
+    },
+    failureCategories: merged.failureCategories ?? DEFAULT_OPTIONS.failureCategories,
+    knownIssues: merged.knownIssues ?? DEFAULT_OPTIONS.knownIssues,
+    owners: merged.owners ?? DEFAULT_OPTIONS.owners,
+    historyLimit: merged.historyLimit ?? DEFAULT_OPTIONS.historyLimit,
+    historyDir: options?.historyDir ?? DEFAULT_OPTIONS.historyDir,
+    html: {
+      outputFile: htmlOutputFile,
+      embedAttachments: html?.embedAttachments ?? DEFAULT_OPTIONS.html.embedAttachments,
+      maxEmbedBytes,
+      theme,
+    },
+    theme,
+    ...(merged.prCommentFile ? { prCommentFile: merged.prCommentFile } : {}),
+    ...(merged.slackPayloadFile ? { slackPayloadFile: merged.slackPayloadFile } : {}),
   };
 }

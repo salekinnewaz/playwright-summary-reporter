@@ -1,0 +1,827 @@
+@import "tailwindcss";
+
+/* -------------------------------------------------------------------------- */
+/* Design tokens                                                               */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * Every status colour ships twice, because WCAG asks two different questions.
+ *
+ *   --<name>       paints *graphics* — donut slices, gantt segments, spark bars,
+ *                  progress fills, focus rings. WCAG 1.4.11 asks for 3:1 against
+ *                  whatever is adjacent, and every value below clears it on all
+ *                  four surfaces in both themes.
+ *
+ *   --<name>-text  paints *text* — chip labels, metric values, table numbers.
+ *                  WCAG 1.4.3 asks for 4.5:1, and the raw token does not clear it:
+ *                  a chip lays its own colour over a 12% tint of itself, which
+ *                  drags the background towards the text, and the light theme's
+ *                  tokens were simply too close to its surfaces to begin with.
+ *
+ * The text tokens are solved, not eyeballed: each one is walked toward its
+ * theme's pole until its worst case clears 4.5:1 against every raw surface AND
+ * against the 12% tint composited over each of them. The graphic tokens are
+ * deliberately left alone — lightening them to satisfy a text rule would wash
+ * out the charts to fix a problem the charts never had.
+ *
+ * `--accent-fill` exists for the same reason: white text on `--accent` is 3.68:1
+ * in the dark theme, which passes for a fill but not for the label on it.
+ */
+:root,
+[data-theme='dark'] {
+  --bg: #090d12;
+  --surface: #0f151d;
+  --surface-2: #151d27;
+  --surface-3: #1b2532;
+  --border: #223041;
+  --border-strong: #2e4055;
+  --text: #e6edf3;
+  --text-2: #b6c2cf;
+  --muted: #8b9bae;
+  --accent: #3b82f6;
+  --accent-text: #5a96f7;
+  --accent-fill: #2563eb;
+  --accent-fill-hover: #1d4ed8;
+  --passed: #22c55e;
+  --passed-text: #22c55e;
+  --failed: #ef4444;
+  --failed-text: #f26666;
+  --flaky: #f59e0b;
+  --flaky-text: #f59e0b;
+  --skipped: #8393a7;
+  --skipped-text: #8c9bad;
+  --timeout: #f97316;
+  --timeout-text: #f97316;
+  --info: #38bdf8;
+  --info-text: #38bdf8;
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.18);
+  --shadow-overlay: 0 12px 32px rgba(0, 0, 0, 0.28);
+  color-scheme: dark;
+}
+
+[data-theme='light'] {
+  --bg: #f6f8fa;
+  --surface: #ffffff;
+  --surface-2: #f1f5f9;
+  --surface-3: #e8eef4;
+  --border: #dce3eb;
+  --border-strong: #c3cfdb;
+  --text: #0f172a;
+  --text-2: #334155;
+  --muted: #52657a;
+  --accent: #2563eb;
+  --accent-text: #2158d1;
+  --accent-fill: #2563eb;
+  --accent-fill-hover: #1d4ed8;
+  --passed: #15803d;
+  --passed-text: #126f35;
+  --failed: #dc2626;
+  --failed-text: #b92020;
+  --flaky: #b45309;
+  --flaky-text: #9e4908;
+  --skipped: #64748b;
+  --skipped-text: #556376;
+  --timeout: #c2410c;
+  --timeout-text: #ab390b;
+  --info: #0369a1;
+  --info-text: #03659b;
+  --shadow-card: 0 1px 2px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.05);
+  color-scheme: light;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Base                                                                        */
+/* -------------------------------------------------------------------------- */
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  height: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: Inter, ui-sans-serif, system-ui, -apple-system, sans-serif;
+  font-size: 14px;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+code,
+pre,
+.mono {
+  font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+/* Every metric is tabular so columns of numbers align and never jitter. */
+.num {
+  font-variant-numeric: tabular-nums;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+/*
+ * Off-screen until focused, then pinned top-left above everything. It must be
+ * visible when focused — a skip link that stays clipped is worse than none,
+ * because a keyboard user tabs onto it and sees nothing happen.
+ */
+.skip-link {
+  position: fixed;
+  top: 8px;
+  left: 8px;
+  z-index: 100;
+  padding: 8px 14px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface-3);
+  color: var(--text);
+  font-size: 14px;
+  text-decoration: none;
+  transform: translateY(-200%);
+}
+
+.skip-link:focus {
+  transform: translateY(0);
+}
+
+/* `main` is focused programmatically by the skip link; a ring on a whole
+   region reads as a bug, and the link itself already showed the focus. */
+main:focus {
+  outline: none;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Typography scale                                                            */
+/* -------------------------------------------------------------------------- */
+
+.t-display {
+  font-size: 28px;
+  line-height: 1.2;
+  font-weight: 600;
+}
+
+.t-section {
+  font-size: 20px;
+  line-height: 1.3;
+  font-weight: 600;
+}
+
+.t-card {
+  font-size: 16px;
+  line-height: 1.4;
+  font-weight: 600;
+}
+
+.t-body {
+  font-size: 14px;
+  line-height: 1.5;
+}
+
+.t-meta {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Surfaces                                                                    */
+/* -------------------------------------------------------------------------- */
+
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 20px;
+  box-shadow: var(--shadow-card);
+}
+
+.card-2 {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 20px;
+}
+
+[data-density='compact'] .card,
+[data-density='compact'] .card-2 {
+  padding: 14px;
+}
+
+.section-gap {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+[data-density='compact'] .section-gap {
+  gap: 16px;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Controls                                                                    */
+/* -------------------------------------------------------------------------- */
+
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 14px;
+  cursor: pointer;
+  transition: background 120ms ease, border-color 120ms ease;
+}
+
+.btn:hover {
+  background: var(--surface-3);
+}
+
+/*
+ * The fill is `--accent-fill`, not `--accent`: white text on the raw dark-theme
+ * accent is 3.68:1, which passes for a graphic but not for the label on it.
+ */
+.btn-primary {
+  background: var(--accent-fill);
+  border-color: var(--accent-fill);
+  color: #fff;
+}
+
+.btn-primary:hover {
+  background: var(--accent-fill-hover);
+  border-color: var(--accent-fill-hover);
+}
+
+.btn-ghost {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-2);
+}
+
+/*
+ * `.btn-ghost` is used both with and without `.btn`. On its own it is a bare
+ * reset for the inline text buttons inside table cells — a test title, a saved
+ * view name — which inherit the row's type size and have no box of their own.
+ * 24px is the smallest target a touch user can reliably land on, and a bare
+ * 12px text button renders at 21px. Scoped with `:not(.btn)` so the combined
+ * `.btn.btn-ghost` keeps the 32px floor `.btn` already gives it.
+ */
+.btn-ghost:not(.btn) {
+  min-height: 24px;
+  min-width: 24px;
+}
+
+.btn-ghost:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.input {
+  min-height: 32px;
+  padding: 0 12px;
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 14px;
+}
+
+.input::placeholder {
+  color: var(--muted);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Chips                                                                       */
+/* -------------------------------------------------------------------------- */
+
+.chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+/*
+ * A chip that is itself the control — the Cross-Browser Matrix cell is the only
+ * one — needs a real hit area. The label is 12px, so the natural box is 23px
+ * tall, which is below the 24px floor a touch target has to clear.
+ */
+button.chip {
+  min-height: 24px;
+  min-width: 24px;
+  font: inherit;
+  cursor: pointer;
+}
+
+/*
+ * Status chips: 12% tinted background, 35% tinted border, and the *text*
+ * token for the label — the tint pulls the background toward the raw token, so
+ * the raw token cannot clear 4.5:1 against its own chip.
+ */
+.chip-passed {
+  background: color-mix(in srgb, var(--passed) 12%, transparent);
+  color: var(--passed-text);
+  border-color: color-mix(in srgb, var(--passed) 35%, transparent);
+}
+
+.chip-failed {
+  background: color-mix(in srgb, var(--failed) 12%, transparent);
+  color: var(--failed-text);
+  border-color: color-mix(in srgb, var(--failed) 35%, transparent);
+}
+
+.chip-flaky {
+  background: color-mix(in srgb, var(--flaky) 12%, transparent);
+  color: var(--flaky-text);
+  border-color: color-mix(in srgb, var(--flaky) 35%, transparent);
+}
+
+.chip-skipped {
+  background: color-mix(in srgb, var(--skipped) 12%, transparent);
+  color: var(--skipped-text);
+  border-color: color-mix(in srgb, var(--skipped) 35%, transparent);
+}
+
+.chip-timeout {
+  background: color-mix(in srgb, var(--timeout) 12%, transparent);
+  color: var(--timeout-text);
+  border-color: color-mix(in srgb, var(--timeout) 35%, transparent);
+}
+
+.chip-info {
+  background: color-mix(in srgb, var(--info) 12%, transparent);
+  color: var(--info-text);
+  border-color: color-mix(in srgb, var(--info) 35%, transparent);
+}
+
+.chip-accent {
+  background: color-mix(in srgb, var(--accent) 12%, transparent);
+  color: var(--accent-text);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Tables                                                                      */
+/* -------------------------------------------------------------------------- */
+
+.table-wrap {
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: auto;
+  background: var(--surface);
+}
+
+table.data {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 14px;
+}
+
+table.data th {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 600;
+  text-align: left;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  white-space: nowrap;
+}
+
+table.data td {
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+table.data tbody tr:last-child td {
+  border-bottom: none;
+}
+
+table.data tbody tr:hover {
+  background: var(--surface-2);
+}
+
+table.data .sticky-col {
+  position: sticky;
+  left: 0;
+  z-index: 2;
+  background: var(--surface);
+}
+
+table.data th.sticky-col {
+  z-index: 3;
+  background: var(--surface-2);
+}
+
+table.data tbody tr:hover .sticky-col {
+  background: var(--surface-2);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Layout                                                                      */
+/* -------------------------------------------------------------------------- */
+
+.app {
+  display: flex;
+  min-height: 100%;
+}
+
+.sidebar {
+  width: 240px;
+  flex: 0 0 240px;
+  background: var(--surface);
+  border-right: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  transition: width 140ms ease, flex-basis 140ms ease;
+}
+
+.sidebar[data-rail='1'] {
+  width: 64px;
+  flex-basis: 64px;
+}
+
+.topbar {
+  position: sticky;
+  top: 0;
+  z-index: 30;
+  height: 56px;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 24px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+}
+
+.runbar {
+  position: sticky;
+  top: 56px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 8px 24px;
+  background: var(--surface-2);
+  border-bottom: 1px solid var(--border);
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.content {
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 1440px;
+  padding: 24px;
+  margin: 0 auto;
+  width: 100%;
+}
+
+.nav-item {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 40px;
+  padding: 0 12px;
+  border: none;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 8px;
+}
+
+.nav-item:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.nav-item[aria-current='page'] {
+  background: var(--surface-3);
+  color: var(--text);
+  font-weight: 600;
+}
+
+.drawer-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: rgba(0, 0, 0, 0.5);
+}
+
+.drawer {
+  position: fixed;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 50;
+  width: min(720px, 100vw);
+  background: var(--surface);
+  border-left: 1px solid var(--border);
+  box-shadow: var(--shadow-overlay);
+  display: flex;
+  flex-direction: column;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  align-items: flex-start;
+  justify-content: center;
+  padding: 10vh 16px 16px;
+  background: rgba(0, 0, 0, 0.55);
+}
+
+.modal {
+  width: min(720px, 100%);
+  max-height: 80vh;
+  overflow: auto;
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: var(--shadow-overlay);
+}
+
+.bottom-bar {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 35;
+  display: none;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+}
+
+.bottom-bar button {
+  flex: 1 1 0;
+  min-height: 40px;
+  border: none;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 2px;
+  cursor: pointer;
+}
+
+.bottom-bar button[aria-current='page'] {
+  color: var(--accent-text);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Gantt                                                                       */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * 32px lane, 4px inset top and bottom, so every segment is a 24px-tall target.
+ * Width stays proportional to the timeline — that is the point of a Gantt — and
+ * a short segment is exempt from the 24px *width* floor because the same
+ * "open this test" action is available from the full-width rows of the Tests
+ * table and the Slowest Specifications list.
+ */
+.gantt-lane {
+  position: relative;
+  height: 32px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.gantt-seg {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  border-radius: 4px;
+  min-width: 2px;
+}
+
+/* The hatched segment is what makes tests + setup/teardown reconcile visibly. */
+.gantt-seg-setup {
+  background-image: repeating-linear-gradient(
+    45deg,
+    color-mix(in srgb, var(--muted) 35%, transparent) 0 4px,
+    transparent 4px 8px
+  );
+  border: 1px dashed var(--border-strong);
+}
+
+.swatch-setup {
+  background-image: repeating-linear-gradient(
+    45deg,
+    color-mix(in srgb, var(--muted) 45%, transparent) 0 4px,
+    transparent 4px 8px
+  );
+  border: 1px dashed var(--border-strong);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Sparks                                                                      */
+/* -------------------------------------------------------------------------- */
+
+.spark {
+  display: inline-flex;
+  gap: 2px;
+  align-items: center;
+}
+
+.spark i {
+  display: block;
+  width: 4px;
+  height: 12px;
+  border-radius: 2px;
+  background: var(--surface-3);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Scrollbars                                                                  */
+/* -------------------------------------------------------------------------- */
+
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+  border: 2px solid var(--bg);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Responsive                                                                  */
+/* -------------------------------------------------------------------------- */
+
+.mobile-menu {
+  display: none;
+}
+
+@media (max-width: 767px) {
+  .sidebar {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 0;
+    z-index: 45;
+    transform: translateX(-100%);
+    transition: transform 160ms ease;
+  }
+
+  .sidebar[data-open='1'] {
+    transform: translateX(0);
+  }
+
+  .content {
+    padding: 16px;
+    padding-bottom: 72px;
+  }
+
+  .topbar {
+    padding: 0 16px;
+    gap: 8px;
+  }
+
+  .topbar-actions {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .topbar-actions::-webkit-scrollbar {
+    display: none;
+  }
+
+  .mobile-menu {
+    display: inline-flex;
+  }
+
+  .runbar {
+    padding: 8px 16px;
+    top: 56px;
+  }
+
+  .bottom-bar {
+    display: flex;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Motion                                                                      */
+/* -------------------------------------------------------------------------- */
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
+/* Print — Executive Brief PDF export                                          */
+/* -------------------------------------------------------------------------- */
+
+@media print {
+  :root,
+  [data-theme='dark'],
+  [data-theme='light'] {
+    --bg: #ffffff;
+    --surface: #ffffff;
+    --surface-2: #f8fafc;
+    --surface-3: #f1f5f9;
+    --border: #dce3eb;
+    --border-strong: #c3cfdb;
+    --text: #0f172a;
+    --text-2: #334155;
+    --muted: #52657a;
+    --shadow-card: none;
+    --shadow-overlay: none;
+    /* Print repaints the surfaces, so it is a third theme with its own text
+       tokens: the light theme's were solved against #e8eef4, and #f8fafc /
+       #f1f5f9 are different backgrounds with different worst cases. */
+    --passed: #15803d;
+    --passed-text: #137438;
+    --failed: #dc2626;
+    --failed-text: #c22121;
+    --flaky: #b45309;
+    --flaky-text: #a44c08;
+    --skipped: #64748b;
+    --skipped-text: #59677c;
+    --timeout: #c2410c;
+    --timeout-text: #b43c0b;
+    --info: #0369a1;
+    --info-text: #0369a1;
+    --accent: #2563eb;
+    --accent-text: #225cdb;
+    --accent-fill: #2563eb;
+    --accent-fill-hover: #1d4ed8;
+  }
+
+  body {
+    background: #fff;
+    color: #0f172a;
+  }
+
+  .no-print,
+  .skip-link,
+  .sidebar,
+  .topbar,
+  .runbar,
+  .bottom-bar,
+  .drawer,
+  .drawer-backdrop,
+  .modal-backdrop {
+    display: none !important;
+  }
+
+  .content {
+    max-width: none;
+    padding: 0;
+  }
+
+  .card,
+  .card-2 {
+    break-inside: avoid;
+    box-shadow: none;
+  }
+}

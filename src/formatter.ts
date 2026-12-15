@@ -2,8 +2,11 @@ import type {
   FailureCategory,
   FormatOptions,
   SummaryData,
+  SummaryReport,
   TestRecord,
 } from './types';
+import { formatPassRate1, formatPassRateDelta, isFailureOutcome } from './shared/metrics';
+import { testTarget } from './shared/paths';
 import {
   buildDurationBar,
   buildHealthBar,
@@ -31,6 +34,22 @@ const DURATION_BAR_SEGMENTS = 10;
  */
 function cell(value: string): string {
   return escapeMarkdown(value.replace(/\r?\n/g, ' '));
+}
+
+/**
+ * Makes a value safe to place inside a fenced code block.
+ *
+ * A fence is closed by the first line that opens with at least as many
+ * backticks as the fence itself, so a test whose error message contains
+ * ``` would terminate the block early — and everything after it, including an
+ * error message carrying raw HTML, would be rendered as Markdown. The fence is
+ * widened to one backtick more than the longest run inside the value, which is
+ * the only form that cannot be closed from within.
+ */
+function fenceFor(value: string): string {
+  const longestRun = [...value.matchAll(/`+/g)].reduce((longest, match) => Math.max(longest, match[0].length), 0);
+
+  return '`'.repeat(Math.max(3, longestRun + 1));
 }
 
 /** Builds a GitHub-Flavored Markdown table from a header row and body rows. */
@@ -169,7 +188,7 @@ function failureBadge(record: TestRecord): string {
 
 /** Renders the "Failed Tests" table, or `undefined` when there are no failures. */
 function renderFailedTests(tests: TestRecord[]): string | undefined {
-  const failed = tests.filter((t) => t.outcome === 'failed' || t.outcome === 'timedOut');
+  const failed = tests.filter((t) => isFailureOutcome(t.outcome));
 
   if (failed.length === 0) {
     return undefined;
@@ -194,7 +213,7 @@ function renderFailedTests(tests: TestRecord[]): string | undefined {
  * failures contributes one entry per distinct line.
  */
 export function buildRerunCommand(tests: TestRecord[]): string {
-  const failed = tests.filter((t) => t.outcome === 'failed' || t.outcome === 'timedOut');
+  const failed = tests.filter((t) => isFailureOutcome(t.outcome));
 
   if (failed.length === 0) {
     return '';
@@ -204,7 +223,7 @@ export function buildRerunCommand(tests: TestRecord[]): string {
   const seen = new Set<string>();
 
   for (const test of failed) {
-    const target = `${test.file}:${test.line}`;
+    const target = testTarget(test.file, test.line);
     if (!seen.has(target)) {
       seen.add(target);
       targets.push(target);
@@ -222,12 +241,14 @@ function renderRerunBlock(tests: TestRecord[]): string | undefined {
     return undefined;
   }
 
+  const fence = fenceFor(command);
+
   return [
     '#### 🔁 Re-run only failed tests',
     '',
-    '```bash',
+    `${fence}bash`,
     command,
-    '```',
+    fence,
   ].join('\n');
 }
 
@@ -261,7 +282,7 @@ function renderFlakyTests(tests: TestRecord[]): string | undefined {
  * assistant can triage without needing to re-read the run.
  */
 export function buildAiPrompt(tests: TestRecord[], title: string): string {
-  const failed = tests.filter((t) => t.outcome === 'failed' || t.outcome === 'timedOut');
+  const failed = tests.filter((t) => isFailureOutcome(t.outcome));
 
   if (failed.length === 0) {
     return '';
@@ -282,6 +303,8 @@ export function buildAiPrompt(tests: TestRecord[], title: string): string {
 
   failed.forEach((test, index) => {
     const meta = failureCategoryMeta(test.category ?? 'runtime');
+    const error = test.error ?? '(no error message captured)';
+    const fence = fenceFor(error);
 
     lines.push(`### ${index + 1}. ${test.title}`);
     lines.push('');
@@ -292,9 +315,9 @@ export function buildAiPrompt(tests: TestRecord[], title: string): string {
     lines.push(`- **Retries:** ${test.retries}`);
     lines.push('- **Error:**');
     lines.push('');
-    lines.push('```');
-    lines.push(test.error ?? '(no error message captured)');
-    lines.push('```');
+    lines.push(fence);
+    lines.push(error);
+    lines.push(fence);
     lines.push('');
   });
 
@@ -315,9 +338,13 @@ function renderAiPrompt(tests: TestRecord[], title: string): string | undefined 
     return undefined;
   }
 
+  // The prompt itself carries fenced error blocks, so the outer fence has to be
+  // wider than any fence the prompt contains or the two would interleave.
+  const fence = fenceFor(prompt);
+
   return accordion(
     '🤖 AI Debugging Prompt (click to copy for Copilot / Claude / Cursor)',
-    ['```text', prompt, '```'].join('\n'),
+    [`${fence}text`, prompt, fence].join('\n'),
   );
 }
 
@@ -471,4 +498,204 @@ export function formatSummary(data: SummaryData, options?: FormatOptions): strin
   sections.push(FOOTER);
 
   return `${sections.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd()}\n`;
+}
+
+/* -------------------------------------------------------------------------- */
+/* v3 Markdown                                                                 */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * Renders the v3 Markdown document.
+ *
+ * Every number here comes from the shared metrics module — the same code the
+ * HTML viewer runs — so the two documents agree to the decimal. The v2
+ * document is written separately and unchanged.
+ */
+export function formatV3Summary(report: SummaryReport): string {
+  const { stats, verdict, readiness, qualityGate, diff, clusters, quarantine, owners } = report;
+  const sections: string[] = [];
+
+  sections.push(`## ${report.title}`);
+  sections.push('');
+
+  sections.push(
+    `> **${verdict.verdict}** · Quality Gate **${qualityGate.passed ? 'PASS' : 'FAIL'}** · ` +
+      `Readiness Score **${readiness.score}/100** (${readiness.grade})`,
+  );
+  sections.push('>');
+  sections.push(`> ${verdict.headline}`);
+
+  if (verdict.subline) {
+    sections.push('>');
+    sections.push(`> ${verdict.subline}`);
+  }
+
+  if (report.globalErrors.length > 0) {
+    sections.push('');
+    sections.push('### Run-level errors');
+    sections.push('');
+
+    for (const error of report.globalErrors) {
+      const fence = fenceFor(error);
+
+      sections.push(fence);
+      sections.push(error);
+      sections.push(fence);
+      sections.push('');
+    }
+  }
+
+  if (report.notRunTests.length > 0) {
+    sections.push('');
+    sections.push(`### Not run (${report.notRunTests.length})`);
+    sections.push('');
+    sections.push(table(
+      ['Test', 'Project', 'Location'],
+      report.notRunTests.map((test) => [cell(test.title), cell(test.project), cell(`${test.file}:${test.line}`)]),
+    ));
+    sections.push('');
+  }
+
+  sections.push('');
+  sections.push(renderV3Kpis(report));
+  sections.push('');
+
+  sections.push('### Readiness Score');
+  sections.push('');
+  sections.push(table(
+    ['Factor', 'Impact', 'Formula'],
+    readiness.factors.map((factor) => [cell(factor.label), String(factor.impact), cell(factor.detail)]),
+  ));
+  sections.push('');
+
+  sections.push('### Quality Gate');
+  sections.push('');
+  sections.push(table(
+    ['Check', 'Expectation', 'Actual', 'Result'],
+    qualityGate.checks.map((check) => [
+      cell(check.label),
+      cell(check.expectation),
+      cell(check.actual),
+      check.passed ? 'PASS' : 'FAIL',
+    ]),
+  ));
+  sections.push('');
+
+  if (clusters.length > 0) {
+    sections.push('### Failure Clusters');
+    sections.push('');
+    sections.push(table(
+      ['Fingerprint', 'Category', 'Severity', 'Owner', 'Tests', 'State', 'Signature'],
+      clusters.map((cluster) => [
+        `\`${cluster.fingerprint}\``,
+        cell(cluster.category),
+        cluster.severity,
+        cell(cluster.owner),
+        String(cluster.count),
+        cluster.knownIssue?.muted ? 'Muted' : cluster.isNew ? 'New' : 'Known',
+        cell(cluster.signature.slice(0, 120)),
+      ]),
+    ));
+    sections.push('');
+  }
+
+  sections.push('### History Diff');
+  sections.push('');
+
+  if (!diff.available) {
+    sections.push('_No previous run to diff against._');
+  } else {
+    sections.push(table(
+      ['Signal', 'Count'],
+      [
+        ['New failures', String(diff.newFailures.length)],
+        ['Newly fixed', String(diff.newlyFixed.length)],
+        ['Still failing', String(diff.stillFailing.length)],
+        ['Slower', String(diff.slower.length)],
+        ...(diff.flakier ? [[`Flakier +${diff.flakier.delta} vs #${diff.flakier.previousRunNumber}`, String(diff.flakier.current)]] : []),
+      ],
+    ));
+
+    if (typeof diff.passRateDelta === 'number' && typeof diff.previousPassRate === 'number') {
+      sections.push('');
+      sections.push(
+        `Pass rate ${formatPassRate1(stats.passRate)} ` +
+          `(${formatPassRateDelta(stats.passRate, diff.previousPassRate)} vs #${diff.previousRunNumber})`,
+      );
+    }
+  }
+
+  sections.push('');
+
+  if (quarantine.length > 0) {
+    sections.push('### Quarantine Candidates');
+    sections.push('');
+    sections.push(table(
+      ['Test', 'Project', 'Flaky runs', 'Snippet'],
+      quarantine.map((candidate) => [
+        cell(candidate.title),
+        cell(candidate.project),
+        `${candidate.flakyRuns}/${candidate.windowRuns}`,
+        `\`${cell(candidate.fixmeSnippet)}\``,
+      ]),
+    ));
+    sections.push('');
+  }
+
+  if (owners.length > 0) {
+    sections.push('### Owner Load');
+    sections.push('');
+    sections.push(table(
+      ['Owner', 'Total', 'Failed', 'Flaky', 'Open clusters', 'Blockers'],
+      owners.map((owner) => [
+        cell(owner.owner),
+        String(owner.total),
+        String(owner.failed),
+        String(owner.flaky),
+        String(owner.openClusters),
+        String(owner.blockers),
+      ]),
+    ));
+    sections.push('');
+  }
+
+  if (report.shards.length > 0) {
+    sections.push('### Shards');
+    sections.push('');
+    sections.push(table(
+      ['Shard', 'Tests', 'Passed', 'Failed', 'Flaky', 'Duration'],
+      report.shards.map((shard) => [
+        `${shard.index}/${shard.total}`,
+        String(shard.totalTests),
+        String(shard.passed),
+        String(shard.failed),
+        String(shard.flaky),
+        formatDuration(shard.durationMs),
+      ]),
+    ));
+    sections.push('');
+  }
+
+  sections.push(FOOTER);
+
+  return `${sections.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd()}\n`;
+}
+
+/** The v3 KPI strip, rendered at one decimal for the pass rate. */
+function renderV3Kpis(report: SummaryReport): string {
+  const { stats } = report;
+
+  return table(
+    ['Metric', 'Value'],
+    [
+      ['Pass Rate', `**${formatPassRate1(stats.passRate)}**`],
+      ['Passed', `**${stats.passed}**`],
+      ['Failed', `**${stats.failed}**`],
+      ['Flaky', `**${stats.flaky}**`],
+      ['Skipped', `**${stats.skipped}**`],
+      ...(stats.notRun > 0 ? [['Not run', `**${stats.notRun}**`]] : []),
+      ['Total', `**${stats.total}**`],
+      ['Duration', `**${formatDuration(stats.wallTimeMs)}**`],
+    ],
+  );
 }
