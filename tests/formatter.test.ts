@@ -183,6 +183,31 @@ describe('resolveOptions', () => {
       includeRerunCommand: true,
       includeAiPrompt: true,
       collapsibleDetails: false,
+
+      htmlOutputFile: 'playwright-summary.html',
+      historyFile: '.playwright-history.json',
+      historyLimit: 20,
+      shardOutputDir: '',
+      shardInputDir: '',
+      groupFailuresByError: true,
+      includeShardSummary: true,
+      includeSeveritySummary: true,
+      openHtmlReport: 'never',
+      maxInlineAttachmentBytes: 2 * 1024 * 1024,
+      maxTotalInlineBytes: 15 * 1024 * 1024,
+      qualityGate: { maxBlockerFailures: 0, minPassRate: 90, failBuildOnBreach: false },
+      failureCategories: [],
+      knownIssues: {},
+      owners: {},
+
+      historyDir: '',
+      theme: 'dark',
+      html: {
+        outputFile: 'playwright-summary.html',
+        embedAttachments: true,
+        maxEmbedBytes: 2 * 1024 * 1024,
+        theme: 'dark',
+      },
     });
   });
 
@@ -204,6 +229,28 @@ describe('resolveOptions', () => {
     expect(resolved.includeRerunCommand).toBe(false);
     expect(resolved.includeAiPrompt).toBe(false);
     expect(resolved.collapsibleDetails).toBe(true);
+  });
+
+  it('merges quality-gate thresholds instead of replacing the whole object', () => {
+    const resolved = resolveOptions({ qualityGate: { minPassRate: 99 } });
+
+    expect(resolved.qualityGate).toEqual({
+      maxBlockerFailures: 0,
+      minPassRate: 99,
+      failBuildOnBreach: false,
+    });
+  });
+
+  it('keeps an explicit maxFlakyTests threshold', () => {
+    expect(resolveOptions({ qualityGate: { maxFlakyTests: 2 } }).qualityGate.maxFlakyTests).toBe(2);
+  });
+
+  it('omits maxFlakyTests when the caller did not set one', () => {
+    expect(resolveOptions().qualityGate).not.toHaveProperty('maxFlakyTests');
+  });
+
+  it('falls back to the default when an option is explicitly undefined', () => {
+    expect(resolveOptions({ title: undefined }).title).toBe('Playwright Test Summary');
   });
 });
 
@@ -677,6 +724,56 @@ describe('formatSummary — markdown integrity', () => {
 
     expect(markdown).toContain('a \\| b');
   });
+
+  it('widens the fence around an error that carries its own fence', () => {
+    // A closing fence inside the error message would end the code block early,
+    // and everything after it — including any raw HTML the app under test
+    // printed — would be rendered as Markdown instead of shown verbatim.
+    const markdown = formatSummary(
+      makeConsistentSummary(
+        { passed: 0, failed: 1, flaky: 0, skipped: 0 },
+        { tests: [makeTest({ outcome: 'failed', error: 'boom ``` then <img src=x onerror=alert(1)>' })] },
+      ),
+    );
+
+    expect(markdown).toContain('````');
+    expect(markdown).toContain('boom ``` then <img src=x onerror=alert(1)>');
+  });
+
+  it('keeps a three-backtick fence when nothing inside needs more', () => {
+    const markdown = formatSummary(
+      makeConsistentSummary(
+        { passed: 0, failed: 1, flaky: 0, skipped: 0 },
+        { tests: [makeTest({ outcome: 'failed', error: 'plain boom' })] },
+      ),
+    );
+
+    // The outer accordion fence is always one wider than the three-backtick
+    // blocks the prompt contains, so the widths that matter are the inner ones.
+    expect(markdown).toContain('```bash');
+    expect(markdown).not.toMatch(/^`{5,}$/m);
+  });
+
+  it('widens the outer prompt fence past every fence the prompt contains', () => {
+    // The prompt embeds one fenced block per failure, so the accordion fence
+    // has to be wider than all of them or the two levels interleave and the
+    // block is split into rendered Markdown.
+    const markdown = formatSummary(
+      makeConsistentSummary(
+        { passed: 0, failed: 1, flaky: 0, skipped: 0 },
+        { tests: [makeTest({ outcome: 'failed', error: 'boom ``` fence' })] },
+      ),
+    );
+
+    const outer = /^(`{4,})text$/m.exec(markdown)?.[1] ?? '';
+    const inner = /^(`{3,})$/m.exec(markdown)?.[1] ?? '';
+
+    expect(outer.length).toBeGreaterThan(3);
+    expect(outer.length).toBeGreaterThan(inner.length);
+    // The prompt body sits between the two outer fences, so the closing fence
+    // is the last thing before `</details>`.
+    expect(markdown).toContain(`\n${outer}\n</details>`);
+  });
 });
 
 describe('TOTAL MATH CONSISTENCY', () => {
@@ -769,8 +866,10 @@ describe('TOTAL MATH CONSISTENCY', () => {
     );
     expect(chartValues.reduce((sum, value) => sum + value, 0)).toBe(data.total);
 
-    // The health bar must have exactly 12 segments.
-    const healthBar = markdown.match(/`([🟩🟥🟨⬜]+)`/);
+    // The health bar must have exactly 12 segments. The `u` flag is required:
+    // without it the class matches UTF-16 code units, so the emoji would be
+    // split into surrogates and the spread below would count the wrong thing.
+    const healthBar = markdown.match(/`([🟩🟥🟨⬜]+)`/u);
     expect(healthBar).not.toBeNull();
     expect([...(healthBar?.[1] ?? '')]).toHaveLength(12);
 
