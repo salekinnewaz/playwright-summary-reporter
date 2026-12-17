@@ -10,6 +10,7 @@
  *   - nothing in the DOM ever loads from a remote origin
  *   - every headline number rendered matches the injected JSON payload
  *   - the raw credentials never reach the DOM, but their masked forms do
+ *   - no emitted file names the machine that produced it
  *   - the report contains no banned vocabulary
  *
  * Run it with `node examples/demo-suite/verify-report.mjs [path-to-html]`.
@@ -17,8 +18,11 @@
 
 import { createRequire } from 'node:module';
 import * as fs from 'node:fs';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+
+import { expandReport, readEmbeddedPayload } from '../../dist/index.js';
 
 const require = createRequire(import.meta.url);
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -69,14 +73,18 @@ function section(title) {
 /* -------------------------------------------------------------------------- */
 
 const html = fs.readFileSync(reportPath, 'utf8');
-const match = html.match(/window\.__PLAYWRIGHT_SUMMARY_DATA__\s*=\s*([\s\S]*?);\s*<\/script>/);
+const embedded = readEmbeddedPayload(html);
 
-if (!match) {
+if (!embedded) {
   console.error('Could not find the injected payload in the report.');
   process.exit(1);
 }
 
-const payload = JSON.parse(match[1]);
+// Read through the same two functions the browser uses. The file carries a
+// compacted, gzipped transport of the report, so asserting against the raw
+// expression would be asserting against base64 — and would pass or fail for
+// reasons that have nothing to do with what a reader sees.
+const payload = expandReport(embedded);
 
 const { chromium } = require('@playwright/test');
 
@@ -174,6 +182,50 @@ check(
   `${clusterChips.join(', ')} vs ${expectedFingerprints.join(', ')}`,
 );
 
+/* The Readiness Score and the Quality Gate are the two claims a release decision
+   rests on, so the report has to show its working rather than a number. The
+   breakdown is opened here and every factor and every gate rule is asserted:
+   "all gate rules rendered" is the acceptance criterion, and a rule that is
+   computed but never drawn is indistinguishable from a rule that does not
+   exist. */
+await page.click('[data-testid="toggle-readiness"]');
+await page.waitForSelector('[data-testid="readiness-breakdown"]');
+
+const breakdown = await page.locator('[data-testid="readiness-breakdown"]').innerText();
+
+check(
+  'Every Readiness Score factor is rendered with its formula',
+  payload.readiness.factors.every((factor) => breakdown.includes(factor.label) && breakdown.includes(factor.detail)),
+  payload.readiness.factors.map((factor) => factor.detail).join(' | '),
+);
+
+// The breakdown is the formula, so it has to add up to the score on the chip. A
+// viewer that drew one set of numbers and scored from another would be the exact
+// failure this check exists to catch.
+const factorSum = payload.readiness.factors.reduce((sum, factor) => sum + factor.impact, 0);
+check(
+  'The rendered factors sum to the Readiness Score on the chip',
+  Math.max(0, Math.min(100, 100 + factorSum)) === payload.readiness.score,
+  `100 ${payload.readiness.factors.map((factor) => `+ ${factor.impact}`).join(' ')} = ${100 + factorSum}, chip says ${payload.readiness.score}`,
+);
+
+check(
+  'Every Quality Gate rule is rendered with its expectation and actual',
+  payload.qualityGate.checks.length > 0 &&
+    payload.qualityGate.checks.every(
+      (rule) => breakdown.includes(rule.label) && breakdown.includes(rule.expectation) && breakdown.includes(rule.actual),
+    ),
+  payload.qualityGate.checks.map((rule) => `${rule.label} ${rule.expectation} / ${rule.actual}`).join(' | '),
+);
+
+check(
+  'The Quality Gate result agrees with its own rendered rules',
+  payload.qualityGate.passed === payload.qualityGate.checks.every((rule) => rule.passed),
+  `${payload.qualityGate.passed} vs ${payload.qualityGate.checks.map((rule) => `${rule.id}=${rule.passed}`).join(', ')}`,
+);
+
+await page.click('[data-testid="toggle-readiness"]');
+
 const ownerTable = await page.locator('table.data').filter({ hasText: 'Open clusters' }).first().innerText();
 check(
   'Owner Load renders every owner',
@@ -213,21 +265,94 @@ await page.waitForSelector('[data-testid="tests-search"]');
 
 const rowCount = await page.locator('[data-testid^="test-row-"]').count();
 
-// The explorer windows at 100 rows per page, so a 30-test demo renders in one
-// page while a 1,000-test suite would page. Assert the invariant, not the count.
-const pageSize = 100;
+// The explorer is windowed, so the DOM never holds the whole result set. What
+// must hold is the invariant: the rendered row count is bounded by the window,
+// and the scroll height still describes every row.
+const ROW_HEIGHT = 44;
+const WINDOW_ROWS = Math.ceil(640 / ROW_HEIGHT) + 8;
+
 check(
-  'Tests table lists the first page of tests',
-  rowCount === Math.min(payload.tests.length, pageSize),
-  `${rowCount} vs ${Math.min(payload.tests.length, pageSize)}`,
+  'The windowed table renders at most one window of rows',
+  rowCount > 0 && rowCount <= WINDOW_ROWS,
+  `${rowCount} rows in the DOM, window is ${WINDOW_ROWS}`,
 );
 
-if (payload.tests.length > pageSize) {
-  const pager = await page.locator('body').innerText();
-  check('A large suite paginates', pager.includes(`of ${Math.ceil(payload.tests.length / pageSize)}`), pager.slice(0, 200));
-} else {
-  check('A small suite renders on a single page', rowCount === payload.tests.length, String(rowCount));
-}
+const geometry = await page.evaluate(() => {
+  const scroller = document.querySelector('[data-testid="tests-scroller"]');
+  const table = scroller?.querySelector('table');
+  const head = table?.querySelector('thead');
+  const row = scroller?.querySelector('tbody tr[data-testid^="test-row-"]');
+
+  return {
+    scrollHeight: scroller?.scrollHeight ?? 0,
+    clientHeight: scroller?.clientHeight ?? 0,
+    headHeight: head?.getBoundingClientRect().height ?? 0,
+    rowHeight: row?.getBoundingClientRect().height ?? 0,
+    rowCount: Number(table?.getAttribute('aria-rowcount') ?? 0),
+  };
+});
+
+check('Rows are the comfortable 44px', geometry.rowHeight === ROW_HEIGHT, `${geometry.rowHeight}px`);
+
+check(
+  'The scroll height describes every filtered row',
+  Math.abs(geometry.scrollHeight - (payload.tests.length * ROW_HEIGHT + geometry.headHeight)) <= 1,
+  `${geometry.scrollHeight}px vs ${payload.tests.length * ROW_HEIGHT + geometry.headHeight}px`,
+);
+
+check(
+  'aria-rowcount announces the full result set',
+  geometry.rowCount === payload.tests.length + 1,
+  `${geometry.rowCount} vs ${payload.tests.length + 1}`,
+);
+
+// Scrolling to the bottom must repaint the tail of the result set — that is the
+// whole point of windowing rather than paginating.
+await page.evaluate(() => {
+  const scroller = document.querySelector('[data-testid="tests-scroller"]');
+
+  if (scroller) {
+    scroller.scrollTop = scroller.scrollHeight;
+  }
+});
+
+await page.waitForTimeout(120);
+
+const tail = await page.evaluate(() => {
+  const scroller = document.querySelector('[data-testid="tests-scroller"]');
+  const rows = [...document.querySelectorAll('[data-testid^="test-row-"]')];
+  const last = rows[rows.length - 1];
+
+  return {
+    rendered: rows.length,
+    lastIndex: Number(last?.getAttribute('aria-rowindex') ?? 0),
+    scrollTop: scroller?.scrollTop ?? 0,
+    headerStuck:
+      Math.abs(
+        (document.querySelector('[data-testid="tests-scroller"] thead th')?.getBoundingClientRect().top ?? 0) -
+          (scroller?.getBoundingClientRect().top ?? 0),
+      ) <= 2,
+  };
+});
+
+check(
+  'Scrolling to the bottom renders the last row',
+  tail.lastIndex === payload.tests.length + 1,
+  `last aria-rowindex ${tail.lastIndex} of ${payload.tests.length + 1}`,
+);
+check('The window stays bounded after scrolling', tail.rendered <= WINDOW_ROWS, String(tail.rendered));
+check('The header stays pinned to the top of the viewport', tail.headerStuck, JSON.stringify(tail));
+
+const windowLabel = (await text('[data-testid="tests-window"]')).trim();
+check('The footer reports the rendered window', /Rows \d+–\d+ of \d+ rendered/.test(windowLabel), windowLabel);
+
+await page.evaluate(() => {
+  const scroller = document.querySelector('[data-testid="tests-scroller"]');
+
+  if (scroller) {
+    scroller.scrollTop = 0;
+  }
+});
 
 await page.fill('[data-testid="tests-search"]', payload.tests[0].title.split(' › ').pop());
 const filtered = await page.locator('[data-testid^="test-row-"]').count();
@@ -313,7 +438,7 @@ if (payload.clusters.length === 0) {
   );
   check(
     'Muted headline drops to 0 unmuted root causes',
-    afterHeadline === '0 unmuted root cause(s) blocking release',
+    afterHeadline === '0 unmuted root causes blocking release',
     afterHeadline,
   );
   check('Quality Gate stays FAIL (pass rate is unchanged)', afterGate === beforeGate, `${beforeGate} -> ${afterGate}`);
@@ -371,19 +496,113 @@ const safeWall = Math.max(1, payload.stats.durationMs, maxShardMs);
 const expectedSpeedup = `${(payload.stats.totalCpuMs / safeWall).toFixed(2)}×`;
 check('Shard speedup matches', speedup === expectedSpeedup, `${speedup} !== ${expectedSpeedup}`);
 
+// The speedup is CPU ÷ wall, and wall is the longest shard — not the sum, which
+// would overstate the run by a factor of the shard count.
+const longestShard = payload.shards.reduce((longest, shard) => Math.max(longest, shard.durationMs), 0);
+check('Wall time is the longest shard, not their sum', payload.stats.wallTimeMs === Math.max(1, payload.stats.durationMs, longestShard), `${payload.stats.wallTimeMs} vs ${longestShard}`);
+
+const cpuSum = payload.tests.reduce((sum, test) => sum + test.totalDurationMs, 0);
+check('CPU time is the sum of every test across every shard', payload.stats.totalCpuMs === cpuSum, `${payload.stats.totalCpuMs} vs ${cpuSum}`);
+
+// Rounded half-up to 2 decimals, so `2.005` renders `2.01×` and not `2.00×`.
+const exactRatio = payload.stats.totalCpuMs / safeWall;
+const expectedRounded = (Math.round(exactRatio * 100) / 100).toFixed(2);
+check('Speedup is CPU ÷ wall to two decimals', speedup === `${expectedRounded}×`, `${speedup} vs ${expectedRounded}×`);
+
+const shardCards = await page.locator('[data-testid^="shard-card-"]').count();
+check('One shard card per shard', shardCards === payload.shards.length, `${shardCards} vs ${payload.shards.length}`);
+
+const loadSpread = (await text('[data-testid="load-spread"]')).trim();
+const counts = payload.shards.map((shard) => shard.totalTests);
+const busiest = Math.max(...counts);
+const idlest = Math.min(...counts);
+const expectedSpread = counts.length < 2 || busiest <= 0 ? '0.0%' : `${(((busiest - idlest) / busiest) * 100).toFixed(1)}%`;
+check('Load spread matches the shard test counts', loadSpread === expectedSpread, `${loadSpread} vs ${expectedSpread}`);
+
+// The Markdown is a fourth surface carrying the shard arithmetic, and it is the
+// one that gets pasted into a ticket. A speedup or a load spread computed there
+// by a second rule would read as a different run.
+await page.click('[data-testid="nav-markdown"]');
+await page.click('[data-testid="export-tab-raw"]');
+const shardMarkdown = await text('[data-testid="raw-export"]');
+
+check(
+  'Raw Markdown export carries the same speedup as the HTML',
+  shardMarkdown.includes(`Parallel speedup | ${expectedSpeedup}`),
+  `${expectedSpeedup} — ${shardMarkdown.slice(0, 400)}`,
+);
+check(
+  'Raw Markdown export carries the same load spread as the HTML',
+  shardMarkdown.includes(`Load spread | ${expectedSpread}`),
+  `${expectedSpread} — ${shardMarkdown.slice(0, 400)}`,
+);
+
+await page.click('[data-testid="nav-shards"]');
+await page.waitForSelector('[data-testid="speedup"]');
+
 const setupSegments = await page.locator('[data-testid="gantt-setup"]').count();
 check('Every lane has a hatched setup/teardown segment', setupSegments === payload.timeline.length, `${setupSegments} vs ${payload.timeline.length}`);
 
 const laneArithmetic = payload.timeline.every(
-  (lane) => lane.testsMs + lane.setupTeardownMs === lane.durationMs,
+  (lane) => lane.testsMs + lane.setupTeardownMs + lane.idleMs === lane.durationMs,
 );
-check('tests + setup/teardown === lane duration for every lane', laneArithmetic);
+check('tests + setup/teardown + idle === lane duration for every lane', laneArithmetic);
+
+const laneSegments = payload.timeline.every((lane) => {
+  const summed = lane.segments.reduce((total, segment) => total + segment.durationMs, 0);
+
+  return summed === lane.durationMs;
+});
+check('Every lane segment sums to the lane duration', laneSegments);
+
+// Lane identity is shard + worker *slot*. Two shards both ran a "worker 0", so
+// keying on the slot alone would merge two machines' workers into one lane; and
+// Playwright's `workerIndex` counts worker processes, so keying on that would
+// draw one lane per restart. Either mistake shows up here as a lane count that
+// does not equal the number of distinct `shard::slot` pairs.
+const laneKeys = new Set(payload.timeline.map((lane) => `${lane.shardIndex}::${lane.workerIndex}`));
+check('One lane per shard + worker slot, no duplicates', laneKeys.size === payload.timeline.length, `${laneKeys.size} distinct of ${payload.timeline.length}`);
+
+const phantomLanes = payload.timeline.filter((lane) => !lane.segments.some((segment) => segment.kind === 'test'));
+check('No lane is drawn without a test in it', phantomLanes.length === 0, `${phantomLanes.length} phantom lane(s)`);
+
+const slotsPerShard = new Map();
+for (const lane of payload.timeline) {
+  slotsPerShard.set(lane.shardIndex, (slotsPerShard.get(lane.shardIndex) ?? 0) + 1);
+}
+const declaredWorkers = Math.max(...payload.shards.map((shard) => shard.meta.workers), 1);
+check(
+  'No shard has more lanes than it declared workers',
+  [...slotsPerShard.values()].every((count) => count <= declaredWorkers),
+  `${JSON.stringify([...slotsPerShard])} vs ${declaredWorkers} workers`,
+);
+
+const restartedLanes = payload.timeline.filter((lane) => lane.restarts > 1);
+const renderedLanes = await page.locator('[data-testid^="gantt-lane-"]').count();
+check('Every lane is drawn', renderedLanes === payload.timeline.length, `${renderedLanes} vs ${payload.timeline.length}`);
+
+const idleLanes = payload.timeline.filter((lane) => lane.idleMs > 0);
+const idleSegments = await page.locator('[data-testid="gantt-idle"]').count();
+check(
+  'Idle time is drawn as its own segment',
+  idleSegments === idleLanes.length,
+  `${idleSegments} idle segment(s) for ${idleLanes.length} lane(s)`,
+);
 
 const ganttText = await page.locator('body').innerText();
 check(
   'Gantt renders the reconciliation',
   payload.timeline.every((lane) => ganttText.includes(`Worker ${lane.workerIndex}`)),
   'missing a worker label',
+);
+
+// A restarted worker is one lane carrying several worker processes, and the row
+// has to say so — otherwise a reader compares lane count against worker count
+// and concludes the run was less parallel than it was.
+check(
+  'A restarted worker is labelled on its lane',
+  restartedLanes.every((lane) => ganttText.includes(`${lane.restarts} worker processes`)),
+  `${restartedLanes.length} restarted lane(s) with no label`,
 );
 
 /* -------------------------------------------------------------------------- */
@@ -405,6 +624,23 @@ await page.click('[data-testid="export-tab-raw"]');
 const raw = await text('[data-testid="raw-export"]');
 check('Raw Markdown export carries the verdict', raw.includes(payload.verdict.verdict), raw.slice(0, 120));
 check('Raw Markdown export carries the pass rate', raw.includes(passRate1), passRate1);
+
+// The Markdown is the fourth surface carrying the pixel count, and it is the one
+// a reviewer pastes into a ticket — a number there that disagrees with the
+// drawer is the failure mode this check exists to catch.
+const pixelClusters = payload.clusters.filter((cluster) => cluster.pixelMismatch);
+
+if (pixelClusters.length > 0) {
+  const markdownPixels = pixelClusters.map(
+    (cluster) => `${cluster.pixelMismatch.pixels.toLocaleString('en-US')} pixels (ratio ${cluster.pixelMismatch.ratio.toFixed(2)})`,
+  );
+
+  check(
+    'Raw Markdown export carries the same pixel count as the HTML',
+    markdownPixels.every((value) => raw.includes(value)),
+    `${markdownPixels.join(' | ')} — ${raw.slice(0, 400)}`,
+  );
+}
 
 await page.click('[data-testid="export-tab-brief"]');
 const brief = await text('[data-testid="raw-export"]');
@@ -434,6 +670,7 @@ section('7. Test detail drawer, steps and redaction');
 const secretTest = payload.tests.find((test) => test.stdout.length > 0);
 const visualTest = payload.tests.find((test) => test.visualDiff);
 const flakyTest = payload.tests.find((test) => test.outcome === 'flaky');
+const absentTest = payload.tests.find((test) => test.attachments.some((attachment) => attachment.kind === 'absent'));
 
 await page.click('[data-testid="nav-tests"]');
 await page.waitForSelector('[data-testid="tests-search"]');
@@ -464,12 +701,53 @@ if (secretTest) {
 
   check('Network URLs are redacted', !drawerText.includes('abcdef1234567890'), drawerText.slice(0, 400));
 
+  // The cURL button is the one place a credential leaves the page, so it is
+  // asserted rather than assumed: the copy must be a real command for *this*
+  // row's method and URL, and it must be masked.
+  //
+  // The value is captured by intercepting `clipboard.writeText` rather than by
+  // reading the clipboard back. `file://` is not a secure context in every
+  // Chromium build, so the read path depends on a permission grant this harness
+  // cannot rely on — while the write is exactly what the button exists to do.
+  if (secretTest.network.length > 0) {
+    await page.evaluate(() => {
+      window.__copied = [];
+
+      navigator.clipboard.writeText = (value) => {
+        window.__copied.push(value);
+
+        return Promise.resolve();
+      };
+    });
+
+    const first = secretTest.network[0];
+    const curlButton = page.locator('.drawer table.data tbody tr').first().getByRole('button', { name: 'cURL' });
+
+    await curlButton.click();
+    await page.waitForFunction(() => window.__copied.length > 0);
+
+    const copied = (await page.evaluate(() => window.__copied[0])).trim();
+
+    check('cURL button copies a command for the first request', copied.startsWith(`curl -X ${first.method} `), copied);
+    check('cURL copy targets the row URL', copied.includes(first.url.split('?')[0]), copied);
+
+    // The URL carries `&`, so it must arrive quoted — unquoted, the shell would
+    // background the command at the first ampersand and silently drop the rest.
+    check('cURL copy quotes the URL', copied.includes(`'${first.url}'`), copied);
+
+    for (const raw of RAW_SECRETS) {
+      check(`cURL copy has no raw secret "${raw}"`, !copied.includes(raw), copied);
+    }
+
+    check('cURL copy carries a masked credential', copied.includes('••••••••'), copied);
+  }
+
   await page.keyboard.press('Escape');
   await page.waitForSelector('.drawer', { state: 'detached' });
 }
 
 if (visualTest) {
-  await page.click(`[data-testid="test-row-${visualTest.testId}"] button`);
+  await page.click(`[data-testid="test-row-${visualTest.testId}"] button.vtable-title`);
   await page.waitForSelector('.drawer');
 
   const images = await page.locator('.drawer img').evaluateAll((nodes) =>
@@ -489,6 +767,220 @@ if (visualTest) {
   const after = await slider.inputValue();
   check('Diff slider responds to arrow keys', Number(after) < Number(before), `${before} -> ${after}`);
 
+  // The chips are the only thing telling a reader which side of the divider is
+  // which, so they are asserted at every position rather than at the default
+  // one. Expected is on the left, Actual on the right, and each label must
+  // describe the *visible* share — a chip that kept saying "Expected 50%" while
+  // the divider sat at 0 would be a label that lies.
+  for (const position of [0, 25, 50, 75, 100]) {
+    await slider.fill(String(position));
+
+    const expectedChip = page.locator('[data-testid="diff-expected-chip"]');
+    const actualChip = page.locator('[data-testid="diff-actual-chip"]');
+
+    const expectedText = (await expectedChip.count()) > 0 ? (await expectedChip.innerText()).trim() : null;
+    const actualText = (await actualChip.count()) > 0 ? (await actualChip.innerText()).trim() : null;
+
+    check(
+      `Slider at ${position}: the Expected chip names the visible Expected share`,
+      position === 0 ? expectedText === null : expectedText === `Expected ${position}%`,
+      `${expectedText}`,
+    );
+    check(
+      `Slider at ${position}: the Actual chip names the visible Actual share`,
+      position === 100 ? actualText === null : actualText === `Actual ${100 - position}%`,
+      `${actualText}`,
+    );
+  }
+
+  // The pixel count is parsed once and rendered by one function, so every
+  // surface must print the identical string. A second regex anywhere would be a
+  // second number.
+  const pixelString = visualTest.pixelMismatch
+    ? `${visualTest.pixelMismatch.pixels.toLocaleString('en-US')} pixels (ratio ${visualTest.pixelMismatch.ratio.toFixed(2)})`
+    : null;
+
+  if (pixelString) {
+    const errorPixel = (await text('[data-testid="error-pixel-mismatch"]')).trim();
+    check('Error tab prints the pixel count', errorPixel === pixelString, `${errorPixel} !== ${pixelString}`);
+
+    await page.getByRole('tab', { name: 'Attachments' }).click();
+    await page.waitForSelector('[data-testid="attachments-pixel-mismatch"]');
+
+    const attachmentsPixel = (await text('[data-testid="attachments-pixel-mismatch"]')).trim();
+    check('Attachments tab prints the same pixel count', attachmentsPixel === pixelString, `${attachmentsPixel} !== ${pixelString}`);
+
+    // The cluster card lives behind the rail, and the rail is covered by the
+    // drawer backdrop while a drawer is open — so the drawer closes before the
+    // other two sections are read and reopens afterwards. Navigating from under
+    // the backdrop would be a click the report itself refuses, not a harness bug.
+    await page.keyboard.press('Escape');
+    await page.waitForSelector('.drawer', { state: 'detached' });
+
+    // The cluster card is on two sections, and both must agree.
+    for (const nav of ['failures', 'overview']) {
+      await page.click(`[data-testid="nav-${nav}"]`);
+
+      const clusterPixels = await page
+        .locator('[data-testid^="cluster-pixel-"]')
+        .evaluateAll((nodes) => nodes.map((node) => node.innerText.trim()));
+
+      check(
+        `${nav}: every cluster card prints the same pixel count`,
+        clusterPixels.length > 0 && clusterPixels.every((value) => value === pixelString),
+        JSON.stringify(clusterPixels),
+      );
+    }
+
+    await page.click('[data-testid="nav-tests"]');
+    await page.waitForSelector('[data-testid="tests-search"]');
+    await page.click(`[data-testid="test-row-${visualTest.testId}"] button.vtable-title`);
+    await page.waitForSelector('.drawer');
+  }
+
+  // The lightbox is the only way to read a screenshot of a full page, and it
+  // stacks on top of the drawer: Escape has to close the lightbox first and
+  // leave the drawer open, or the reader loses their place in the run.
+  await page.getByRole('tab', { name: 'Attachments' }).click();
+
+  const zoomButtons = await page.locator('[data-testid^="attachment-zoom-"]').count();
+  check('Every inlined screenshot can be enlarged', zoomButtons > 0, String(zoomButtons));
+
+  await page.locator('[data-testid^="attachment-zoom-"]').first().click();
+  await page.waitForSelector('[data-testid="lightbox"]');
+
+  const lightboxImage = page.locator('[data-testid="lightbox-image"]');
+  const zoomWidth = () => lightboxImage.evaluate((node) => node.style.width);
+
+  const atRest = await zoomWidth();
+  await page.locator('[data-testid="lightbox-zoom-in"]').click();
+  await page.locator('[data-testid="lightbox-zoom-in"]').click();
+  const zoomedIn = await zoomWidth();
+  await page.locator('[data-testid="lightbox-zoom-out"]').click();
+  const zoomedOut = await zoomWidth();
+  await page.locator('[data-testid="lightbox-zoom-reset"]').click();
+  const reset = await zoomWidth();
+
+  check('Lightbox zooms in', Number.parseFloat(zoomedIn) > Number.parseFloat(atRest), `${atRest} -> ${zoomedIn}`);
+  check('Lightbox zooms out', Number.parseFloat(zoomedOut) < Number.parseFloat(zoomedIn), `${zoomedIn} -> ${zoomedOut}`);
+  check('Lightbox resets to 100%', reset === '100%', reset);
+
+  const lightboxHeader = await page.locator('[data-testid="lightbox"]').innerText();
+  check('Lightbox names the attachment it is showing', lightboxHeader.includes(visualTest.attachments[0].name), lightboxHeader.slice(0, 200));
+
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('[data-testid="lightbox"]', { state: 'detached' });
+  check('Escape closes the lightbox and leaves the drawer open', (await page.locator('.drawer').count()) === 1);
+
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('.drawer', { state: 'detached' });
+}
+
+/* The recorded-media surfaces: an inline player with chapters, and a trace that
+   downloads under its real file name. */
+const mediaTest = payload.tests.find((test) =>
+  test.attachments.some((attachment) => attachment.kind === 'video' || attachment.kind === 'trace'),
+);
+
+if (mediaTest) {
+  await page.click('[data-testid="nav-tests"]');
+  await page.waitForSelector('[data-testid="tests-search"]');
+
+  await page.click(`[data-testid="test-row-${mediaTest.testId}"] button.vtable-title`);
+  await page.waitForSelector('.drawer');
+  await page.getByRole('tab', { name: 'Attachments' }).click();
+
+  const videoAttachment = mediaTest.attachments.find((attachment) => attachment.kind === 'video');
+  const traceAttachment = mediaTest.attachments.find((attachment) => attachment.kind === 'trace');
+
+  if (videoAttachment) {
+    await page.waitForSelector('[data-testid="video-player"]');
+
+    check('The video player renders', (await page.locator('[data-testid="video-element"]').count()) === 1);
+    check('The video did not fail to load', (await page.locator('[data-testid="video-error"]').count()) === 0);
+
+    // Decoding is asynchronous even for a `data:` URL that is already in memory,
+    // so the element is read only once it has either metadata or an error.
+    // Reading it the instant the card mounts races the decoder and reports
+    // `HAVE_NOTHING` for a file that plays perfectly well.
+    await page
+      .waitForFunction(
+        () => {
+          const element = document.querySelector('[data-testid="video-element"]');
+
+          return element ? element.readyState >= 1 || element.error !== null : false;
+        },
+        undefined,
+        { timeout: 15_000 },
+      )
+      .catch(() => {
+        // Fall through to the assertions below, which report the real state.
+      });
+
+    const videoState = await page
+      .locator('[data-testid="video-element"]')
+      .evaluate((node) => ({ readyState: node.readyState, error: node.error ? node.error.code : null, duration: node.duration }));
+
+    check('The video element loaded metadata', videoState.readyState >= 1, JSON.stringify(videoState));
+    check('The video element reported no error', videoState.error === null, JSON.stringify(videoState));
+
+    // The chapter list is the attempt's step *tree* flattened in render order —
+    // a `test.step` with nested `expect` calls contributes one chapter per node,
+    // not one per top-level step, so the expectation is counted the same way the
+    // player flattens it.
+    const flattenSteps = (steps) => steps.flatMap((step) => [step, ...flattenSteps(step.steps ?? [])]);
+    const chapters = await page.locator('[data-testid^="video-chapter-"]').count();
+    const expectedChapters = flattenSteps(mediaTest.attempts[videoAttachment.attemptIndex ?? 0]?.steps ?? []).length;
+
+    check('The video carries a chapter per recorded step', chapters === expectedChapters, `${chapters} vs ${expectedChapters}`);
+    check('The video shows a duration', (await text('[data-testid="video-time"]')).includes('/'), await text('[data-testid="video-time"]'));
+
+    if (chapters > 1) {
+      // The last chapter is the one that proves a seek actually moved the
+      // element — the first chapter starts at or near zero, so seeking to it is
+      // indistinguishable from never having sought.
+      await page.locator(`[data-testid="video-chapter-${chapters - 1}"]`).click();
+      await page.waitForFunction(() => {
+        const element = document.querySelector('[data-testid="video-element"]');
+
+        return element ? element.currentTime > 0 : false;
+      });
+
+      const seeked = await page.locator('[data-testid="video-element"]').evaluate((node) => node.currentTime);
+      check('Clicking a chapter seeks the video', seeked > 0, String(seeked));
+    }
+  }
+
+  if (traceAttachment) {
+    await page.waitForSelector('[data-testid="trace-panel"]');
+
+    const download = page.locator('[data-testid="trace-download"]');
+    const href = (await download.getAttribute('href')) ?? '';
+    const fileName = await download.getAttribute('download');
+
+    check('The trace is downloadable', href.length > 0, href.slice(0, 40));
+
+    // Playwright names the attachment `trace` with no extension while the file is
+    // `trace.zip`. Saving it under the attachment name would hand the reader a
+    // file that is not a zip, and `show-trace` would refuse to open it.
+    check('The trace downloads under a .zip name', Boolean(fileName) && fileName.endsWith('.zip'), String(fileName));
+
+    const panelText = await page.locator('[data-testid="trace-panel"]').innerText();
+    const isRemote = /^https?:/i.test(traceAttachment.preview ?? traceAttachment.path ?? '');
+
+    if (isRemote) {
+      check('A served trace links the hosted Trace Viewer', (await page.locator('[data-testid="trace-viewer-link"]').count()) === 1);
+    } else {
+      // `trace.playwright.dev` fetches the trace from the browser, so a report
+      // opened from file:// has no URL it can hand over. Saying so beats a
+      // button that opens a tab showing a CORS error.
+      check('A file:// trace states the Trace Viewer precondition', panelText.includes('Trace Viewer needs a served URL'), panelText.slice(0, 200));
+      check('A file:// trace does not link the hosted Trace Viewer', (await page.locator('[data-testid="trace-viewer-link"]').count()) === 0);
+    }
+
+    check('The trace panel offers the local show-trace command', panelText.includes('show-trace'), panelText.slice(0, 200));
+  }
+
   await page.keyboard.press('Escape');
   await page.waitForSelector('.drawer', { state: 'detached' });
 }
@@ -502,6 +994,71 @@ if (flakyTest) {
 
   const steps = await page.locator('.drawer').innerText();
   check('Step waterfall renders', steps.includes('Step waterfall'), steps.slice(0, 200));
+
+  await page.keyboard.press('Escape');
+  await page.waitForSelector('.drawer', { state: 'detached' });
+}
+
+if (absentTest) {
+  await page.click(`[data-testid="test-row-${absentTest.testId}"] button`);
+  await page.waitForSelector('.drawer');
+
+  await page.getByRole('tab', { name: 'Attachments' }).click();
+  await page.waitForSelector('[data-testid="attachment-absent"]');
+
+  const placeholder = page.locator('[data-testid="attachment-absent"]');
+  const box = await placeholder.first().boundingBox();
+
+  // A retried test attaches the same missing file once per attempt, so the count
+  // comes from the payload rather than from a literal that would silently pass
+  // on the single-attempt case and fail on the two-attempt one.
+  const expectedAbsent = absentTest.attachments.filter((attachment) => attachment.kind === 'absent').length;
+
+  // The placeholder is not decoration: a card that collapses to a one-line note
+  // makes a run whose artifacts were cleaned up look like a run that never
+  // attached anything. The fixed aspect ratio is what keeps the drawer from
+  // reflowing, so the height is asserted as a ratio rather than as a number
+  // that would drift with the viewport.
+  check(
+    'Every missing attachment renders a placeholder',
+    (await placeholder.count()) === expectedAbsent,
+    `${await placeholder.count()} vs ${expectedAbsent}`,
+  );
+  check('The placeholder says the file is unavailable', (await placeholder.first().innerText()).includes('File unavailable'));
+  check(
+    'The placeholder holds a fixed 16:10 aspect ratio',
+    Boolean(box) && Math.abs(box.width / box.height - 16 / 10) < 0.05,
+    box ? `${box.width}×${box.height}` : 'no box',
+  );
+
+  // The path is still the evidence that something *was* attached, so it stays in
+  // the DOM — as text. An `href` would 404 and read as a broken report rather
+  // than as a cleaned-up artifact.
+  //
+  // A blob-imported attachment has no path to keep: Playwright rewrites every
+  // attachment path into the archive as `resources/<sha1>.<ext>`, so the only
+  // thing a blob can say about a missing file is that it is missing. The note is
+  // asserted either way; the path only where the payload carries one.
+  const absentAttachment = absentTest.attachments.find((attachment) => attachment.kind === 'absent');
+  const absentCard = page.locator('.drawer .card-2').filter({ hasText: absentAttachment.name }).first();
+
+  if (absentAttachment.path) {
+    check('The placeholder keeps the recorded path', (await absentCard.innerText()).includes(absentAttachment.path), absentAttachment.path);
+  }
+
+  check('The placeholder does not link the missing file', (await absentCard.locator('a').count()) === 0);
+  check(
+    'The placeholder explains why the file is gone',
+    (await absentCard.innerText()).includes(absentAttachment.note),
+    absentAttachment.note,
+  );
+
+  // The surviving attachment is the control: without it, "the placeholder renders"
+  // would also pass on a test that simply failed to attach anything.
+  const retained = absentTest.attachments.find((attachment) => attachment.kind === 'image');
+  const retainedImage = page.locator('.drawer img').first();
+
+  check('The surviving attachment is still inlined', Boolean(retained) && (await retainedImage.getAttribute('src') ?? '').startsWith('data:image/png'));
 
   await page.keyboard.press('Escape');
   await page.waitForSelector('.drawer', { state: 'detached' });
@@ -531,15 +1088,62 @@ const emittedFiles = [
   path.join(path.dirname(reportPath), 'slack.json'),
 ].filter((file) => fs.existsSync(file));
 
+/**
+ * What a banned-vocabulary scan is allowed to look at.
+ *
+ * The HTML file is one part product text and one part minified React. React's
+ * minifier emits `vs.prototype.render`, which the `/vs\./` pattern matches —
+ * a false positive on a string this project never wrote, in a file where the
+ * pattern can never be fixed. And the embedded payload is gzip+base64, so
+ * scanning the raw file for words would scan a transport encoding and find
+ * nothing either way.
+ *
+ * The rule is about the two things a reader can actually be shown: the report
+ * the reporter produced, and the words on screen. The first is decoded here;
+ * the second is scanned separately, below, against the rendered DOM.
+ */
+function proseOf(file, content) {
+  if (!file.endsWith('.html')) {
+    return content;
+  }
+
+  const decoded = readEmbeddedPayload(content);
+
+  return decoded ? JSON.stringify(expandReport(decoded)) : '';
+}
+
 for (const file of emittedFiles) {
   const content = fs.readFileSync(file, 'utf8');
-  const hits = BANNED.filter((pattern) => pattern.test(content)).map(String);
+  const hits = BANNED.filter((pattern) => pattern.test(proseOf(file, content))).map(String);
 
   check(`No banned vocabulary in ${path.basename(file)}`, hits.length === 0, hits.join(', '));
 
   const leaked = RAW_SECRETS.filter((secret) => content.includes(secret));
   check(`No raw secret in ${path.basename(file)}`, leaked.length === 0, leaked.join(', '));
+
+  // A compressed payload would hide a leaked secret from the scan above, so the
+  // decoded report is scanned too — the file on disk is not the whole story.
+  if (file.endsWith('.html')) {
+    const decodedText = proseOf(file, content);
+    const decodedLeak = RAW_SECRETS.filter((secret) => decodedText.includes(secret));
+
+    check(`No raw secret in the decoded ${path.basename(file)}`, decodedLeak.length === 0, decodedLeak.join(', '));
+  }
+
+  // The report is emailed, archived and merged across runners, so a payload
+  // naming `/Users/<someone>/…` publishes the producing machine's home
+  // directory to everyone who opens it. `file`, `location.file` and the source
+  // snippet were relativised long ago; the stack trace is the string that used
+  // to slip through, which is exactly why this scans the whole file.
+  const home = os.homedir();
+  const runnerLeak = content.includes(home) || content.includes(process.cwd());
+
+  check(`No runner path in ${path.basename(file)}`, !runnerLeak, runnerLeak ? home : '');
 }
+
+const renderedText = await page.locator('body').innerText();
+const renderedHits = BANNED.filter((pattern) => pattern.test(renderedText)).map(String);
+check('No banned vocabulary in the rendered report', renderedHits.length === 0, renderedHits.join(', '));
 
 /* -------------------------------------------------------------------------- */
 /* 9. View preferences and keyboard                                            */
@@ -589,6 +1193,30 @@ await page.keyboard.press('g');
 await page.keyboard.press('o');
 await page.waitForSelector('[data-testid="verdict-banner"]');
 check('`g o` navigates to Overview', page.url().includes('#/overview'), page.url());
+
+// A section change replaces the whole document, so the old scroll offset has to
+// go with it. Asserted on a real scroll, not on the effect's existence: an
+// effect that runs but targets the wrong scroller is the bug this catches.
+//
+// The Overview is used because it is the one section guaranteed to be taller
+// than the viewport, so "scrolled to the bottom" is a real state and not a
+// no-op that would pass for the wrong reason.
+await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
+await page.waitForTimeout(80);
+
+const scrolledTo = await page.evaluate(() => window.scrollY);
+check('The page can be scrolled for this check to mean anything', scrolledTo > 0, String(scrolledTo));
+
+await page.keyboard.press('g');
+await page.keyboard.press('f');
+await page.waitForSelector('[data-testid="nav-failures"][aria-current="page"]');
+
+const afterSectionChange = await page.evaluate(() => window.scrollY);
+check('A section change scrolls back to the top', afterSectionChange === 0, String(afterSectionChange));
+
+await page.keyboard.press('g');
+await page.keyboard.press('o');
+await page.waitForSelector('[data-testid="verdict-banner"]');
 
 /* -------------------------------------------------------------------------- */
 /* 9b. AI Prompt, Compare, Import, Export, rail and `/`                        */
@@ -674,7 +1302,12 @@ const importedJson = {
                   retry: 0,
                   status: 'failed',
                   duration: 200,
-                  error: { message: 'Error: expect(received).toBe(expected) // Object.is equality' },
+                  error: {
+                    message: 'Error: expect(received).toBe(expected) // Object.is equality',
+                    stack: 'Error: charged with key sk_test_51FAKE999SECRET1234567890',
+                  },
+                  stdout: [{ text: '<img src=x onerror="window.__injected = true">\n' }],
+                  steps: [{ title: 'charge the card', duration: 12 }],
                 },
               ],
             },
@@ -712,6 +1345,63 @@ check(
 const importedBody = await page.locator('body').innerText();
 check('An imported report resolves native taxonomy tags', importedBody.includes('import-team'), importedBody.slice(0, 200));
 check('An imported report rebuilds the epic', importedBody.includes('Imported'), importedBody.slice(0, 200));
+
+// An imported file never went through the reporter's collection-time sweep, so
+// the importer is the last line of defence. The raw key was in the JSON's own
+// stack trace; it must not be anywhere on the page.
+//
+// The stack trace is only in the DOM once the failing test's drawer is open, so
+// the drawer is opened first — a scan of the report as imported would find
+// neither the secret nor its mask, and would pass for the wrong reason.
+//
+// `page.content()`, not `innerText()`: the stack sits inside a collapsed
+// `<details>`, so `innerText` would report it absent whether it was masked or
+// not.
+await page.click('[data-testid="nav-tests"]');
+await page.waitForSelector('[data-testid="tests-search"]');
+
+await page
+  .locator('[data-testid^="test-row-"]')
+  .filter({ hasText: 'imported failing test' })
+  .first()
+  .locator('button.vtable-title')
+  .click();
+
+await page.waitForSelector('.drawer');
+
+const importedDom = await page.content();
+check('An imported report masks a credential from the file itself', !importedDom.includes('sk_test_51FAKE999'), importedDom.slice(0, 400));
+check('An imported report keeps the readable key prefix', importedDom.includes('sk_test_••••••••'), importedDom.slice(0, 400));
+
+/* A file a stranger hands you is the one input the reporter never sanitised, so
+   the viewer's own escaping is the only thing standing between a test's stdout
+   and a script running in the reader's browser. The imported report above
+   carries an `<img onerror>` payload in its stdout; React renders a string as a
+   text node, so the markup must survive as *visible characters* and nothing
+   must execute. Asserting only "no element was created" would pass even if the
+   string were dropped on the floor, so the literal text is checked too.
+
+   The payload is in stdout, which lives on the Console & Network tab — the
+   drawer opens on Error, so the tab has to be switched or the assertion would
+   read an empty panel and pass for the wrong reason. */
+await page.locator('.drawer [role="tab"]', { hasText: 'Console & Network' }).click();
+await page.waitForSelector('[data-testid="drawer-stdout"]');
+
+const injected = await page.evaluate(() => window.__injected === true);
+check('Imported markup never executes', !injected, String(injected));
+check(
+  'Imported markup renders as text',
+  (await text('[data-testid="drawer-stdout"]')).includes('<img src=x onerror="window.__injected = true">'),
+  (await text('[data-testid="drawer-stdout"]')).slice(0, 400),
+);
+check(
+  'Imported markup creates no element',
+  (await page.locator('.drawer img[src="x"]').count()) === 0,
+  String(await page.locator('.drawer img[src="x"]').count()),
+);
+
+await page.keyboard.press('Escape');
+await page.waitForSelector('.drawer', { state: 'detached' });
 
 // Export clean HTML writes a file through a blob: download — allowed offline.
 const [download] = await Promise.all([

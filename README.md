@@ -31,14 +31,19 @@ what got worse since last time.
   `test.fixme(...)` line.
 - 👥 **Owner Load** — failures and open clusters per owner, from native Playwright tags.
 - 🔍 **Test Detail Drawer** — retry attempt tabs, a `test.step()` waterfall, an Expected-and-Actual
-  diff slider, the source snippet around the failure, redacted Console & Network, inlined
-  attachments, and per-test run history with a 7-run spark.
+  diff slider, the source snippet around the failure, redacted Console & Network with a copy-as-cURL
+  button per row, inlined attachments, and per-test run history with a 7-run spark.
+- 🎬 **Attachment surfaces** — a screenshot lightbox with zoom, an Expected / Actual / Diff triple
+  with a draggable and keyboard-operable slider, an inline video player whose chapters are the
+  recorded attempt's steps, and a trace download plus the two ways to read it.
+- ⚡ **Virtualised Tests table** — 10,000 tests scroll at 60 fps with ~23 rows in the DOM.
 - ⌘K **Command palette**, `?` shortcuts modal, URL-hash-synced filters, Saved Views, Compare Runs,
   and an Import Playwright JSON flow.
-- 🔒 **Secrets auto-redacted** — stdout, stderr, network URLs, cURL exports, attachment previews and
-  AI Fix Prompts all mask credentials while keeping the readable prefix (`sk_test_••••••••`).
-- 🧩 **Parallel shard merging** — a `playwright-summary-merge` CLI folds CI matrix fragments into one
-  unified report.
+- 🔒 **Secrets auto-redacted** — stdout, stderr, network URLs, cURL exports, attachment previews,
+  imported JSON and AI Fix Prompts all mask credentials while keeping the readable prefix
+  (`sk_test_••••••••`).
+- 🧩 **Parallel shard merging** — a `playwright-summary-reporter merge` CLI folds CI matrix
+  fragments, Playwright blob reports, or both into one unified report.
 - 📦 **Zero runtime dependencies** — only Node.js built-ins (`fs`, `path`, `os`, `crypto`,
   `child_process`). React, Tailwind and Vite are build-time devDependencies only.
 - 🔢 **Mathematically airtight totals** — `Total === Passed + Failed + Flaky + Skipped`, always. A
@@ -70,7 +75,7 @@ export default defineConfig({
         outputFile: 'playwright-summary.md',
         htmlOutputFile: 'playwright-summary.html',
         historyFile: '.playwright-history.json',
-        qualityGate: { maxBlockerFailures: 0, minPassRate: 90 },
+        qualityGate: { maxBlockerClusters: 0, minPassRate: 90 },
       },
     ],
   ],
@@ -138,9 +143,9 @@ Executive Brief.
 | `htmlOutputFile` | `string \| false` | `'playwright-summary.html'` | Path of the single-file interactive HTML report. `false` disables it. |
 | `historyFile` | `string \| false` | `'.playwright-history.json'` | Persistent run history. `false` disables history, the History Diff, sparks and quarantine. |
 | `title` | `string` | `'Playwright Test Summary'` | Heading rendered at the top of the report. |
-| `qualityGate` | `object` | `{ maxBlockerFailures: 0, minPassRate: 90 }` | Gate thresholds. Adds `maxFlakyTests` and `failBuildOnBreach` when set. |
+| `qualityGate` | `object` | `{ maxBlockerClusters: 0, minPassRate: 90 }` | Gate thresholds. See [Quality Gate](#quality-gate) for every key. |
 | `failureCategories` | `{ name; match }[]` | `[]` | Extra failure categories matched before the built-in classifier. First match wins. |
-| `knownIssues` | `Record<fingerprint, { issueId?; muted?; owner? }>` | `{}` | Mute a fingerprint so it stops blocking the verdict and the gate while staying visible. |
+| `knownIssues` | `Record<fingerprint, entry> \| entry[]` | `{}` | Mute a fingerprint — or a `pattern` — so it stops blocking the verdict and the gate while staying visible. |
 | `owners` | `Record<string, string[]>` | `{}` | Owner fallback: owner name → case-insensitive title substrings. |
 | `prCommentFile` | `string` | — | Write the PR sticky-comment body to this path. |
 | `slackPayloadFile` | `string` | — | Write the Slack Block Kit JSON payload to this path. |
@@ -187,12 +192,23 @@ object wins, because it is the newer and more specific form.
 
 ```ts
 qualityGate: {
-  maxBlockerFailures: 0,   // unmuted @severity:blocker failures allowed
-  minPassRate: 90,         // pass rate floor, in percent
-  maxFlakyTests: 2,        // optional
-  failBuildOnBreach: true, // set process.exitCode = 1 and print the verdict to stderr
+  maxBlockerClusters: 0,        // unmuted blocker root causes allowed — counted by cluster
+  minPassRate: 90,              // pass rate floor, in percent
+  maxFailed: 5,                 // optional — cap on failed tests (maxFailedTests still accepted)
+  maxFlakyTests: 2,             // optional — cap on flaky tests
+  maxFlakyRate: 5,              // optional — cap on the flaky rate, in percent
+  maxDurationMs: 600_000,       // optional — cap on the run's wall time
+  failOnBlockerSeverity: 'critical', // optional — hold on any unmuted root cause at this severity or worse
+  failBuildOnBreach: true,      // set process.exitCode = 1 and print the verdict to stderr
 }
 ```
+
+Every threshold is optional except the two that have defaults. A check is only evaluated when its
+threshold is set, so adding `maxFlakyRate` never silently turns on `maxFailed`.
+
+`maxBlockerClusters` counts **root causes**, not executions: one fingerprint that broke twenty tests
+is one blocker. `maxBlockerFailures` is the pre-v3 spelling of the same threshold and is still
+accepted; `maxBlockerClusters` wins when both are set.
 
 With `failBuildOnBreach: true` a breached gate fails the CI job and prints one line:
 
@@ -211,11 +227,34 @@ fingerprint stays stable across runs and across shard merges.
 
 ### Muting a known issue
 
+The record form is keyed by fingerprint, which is all v2.1.2 supported and still works unchanged:
+
 ```ts
 knownIssues: {
   'FP-66F3': { issueId: 'PAY-1234', muted: true, owner: 'payments-team' },
 }
 ```
+
+The list form additionally matches on a `pattern`, which is what lets a team declare a known issue
+*before* the fingerprint exists — a fingerprint is a hash of the normalised error, so nobody can
+predict it:
+
+```ts
+knownIssues: [
+  {
+    pattern: /payment gateway did not respond/i,
+    issueId: 'PAY-1234',
+    issueUrl: 'https://example.com/issues/1234',
+    title: 'Gateway outage',
+    muted: true,
+    owner: 'payments-team',
+  },
+]
+```
+
+A `fingerprint` wins over a `pattern` when both are given. A `RegExp` survives a shard merge: the
+fragment carries its `source` and `flags`, and the merge recompiles it, so pattern matching works
+across shards rather than only inside one.
 
 Muting removes a cluster from the blocker count, the new-regression count and the verdict
 headline. It deliberately does **not** touch the pass rate or the failure count — the Quality Gate
@@ -269,13 +308,27 @@ the true floats and rounding happens once, at the end. Epic Health uses the same
 
 | Factor | Deduction |
 | --- | --- |
-| Unmuted blocker failures | `-min(40, blockers × 20)` |
-| New regressions | `-min(24, newFailures × 8)` |
+| Unmuted blocker **root causes** | `-min(40, blockerClusters × 20)` |
+| New regression **root causes** | `-min(24, regressionClusters × 8)` |
 | Pass-rate gap | `-round((100 - passRate) × 0.8)` |
 | Flaky instability | `-min(15, round(flakyRatePct × 1.5))` |
 
-Grades: `Ready` (≥ 90), `Caution` (≥ 70), `Hold` (below). A single unmuted blocker caps the grade
-at `Hold` no matter how high the score is — a blocker is a release decision, not an arithmetic one.
+```text
+score = max(0, 100
+              - min(40, unmutedBlockerClusters × 20)
+              - min(24, newRegressionClusters × 8)
+              - round((100 - passRate) × 0.8)
+              - min(15, round(flakyRatePct × 1.5)))
+```
+
+Both cluster terms count **root causes, not executions** — one fingerprint that broke twenty tests is
+one deduction, and a muted known issue is excluded from both. The report renders this exact table,
+with the arithmetic it used, behind **Show Readiness Score formula** on the Overview, next to every
+Quality Gate rule with its expectation and its actual.
+
+Grades: `Ready` (≥ 90), `Caution` (≥ 70), `Hold` (below). A single unmuted blocker root cause caps
+the grade at `Hold` no matter how high the score is — a blocker is a release decision, not an
+arithmetic one.
 
 **Root-Cause Fingerprints.** The error message is normalised — `\d+ms` → `<N>ms`, numbers →
 `<N>`, `#id` → `#<id>`, trimmed — then hashed with a 16-bit FNV-1a over
@@ -291,6 +344,18 @@ count.
 you the `test.fixme(...)` line to paste.
 
 **Parallel speedup.** `speedup = totalCpuMs / max(1, wallTimeMs, longestShardMs)`, to two decimals.
+The wall time of a merged run is its **longest** shard, never their sum — parallel jobs overlapped.
+
+**Load spread.** `(busiest - idlest) / busiest × 100`, from **test counts** rather than durations:
+a shard that ran three slow tests is not unbalanced merely because it took longer. A single shard
+reports `0`.
+
+**Interrupted vs never started.** A run that dies mid-flight leaves tests Playwright planned but
+never produced a result for. They are counted in `stats.notRun`, listed in their own table, and
+kept out of the pass-rate denominator — a run that lost a shard must not read as a smaller clean
+one. The two cases are told apart because they need different triage: an `Interrupted` test was
+executing when the run died, so re-running it alone usually reproduces the failure, while a test
+that `Never started` proves nothing about why the run stopped.
 
 ## Parallel CI Shards
 
@@ -314,22 +379,49 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with: { path: shards, merge-multiple: true }
-      - run: npx playwright-summary-merge shards --title "Nightly Regression" --pr pr-comment.md
+      - run: npx playwright-summary-reporter merge shards --title "Nightly Regression" --pr pr-comment.md
 ```
 
 ```bash
-playwright-summary-merge <shard-dir> [options]
+playwright-summary-reporter merge <input-dir> [options]
+
+  <input-dir> holds the shard fragments this reporter writes
+  (shard-<n>-of-<m>.json), Playwright blob reports (*.zip), or both.
 
   --html <file>      Path of the merged HTML report (default: playwright-summary.html)
   --no-html          Skip the HTML report
   --md <file>        Path of the merged Markdown summary (default: playwright-summary.md)
-  --history <file>   Path of the history file (default: .playwright-history.json)
+  --history <path>   History directory, or a .json file (default: .playwright-history.json)
   --no-history       Skip reading and writing history
   --title <text>     Override the report title
   --pr <file>        Write the PR comment body to <file>
   --slack <file>     Write the Slack Block Kit payload to <file>
   --help             Show this message
 ```
+
+Two bins point at the same entry point, so both of these work:
+
+```bash
+npx playwright-summary-reporter merge shards
+npx playwright-summary-merge shards
+```
+
+The input directory is not picky. It reads this reporter's own `shard-<n>-of-<m>.json` fragments,
+**Playwright blob reports** (`*.zip` from `--reporter=blob`), or a mix of both — which means a
+matrix job can keep using Playwright's built-in blob reporter and still get a merged v3 report.
+Blob attachments are extracted next to the HTML report as `<report-name>-assets/`, so they resolve
+as relative links; without an HTML report nothing is extracted and nothing is inlined.
+
+A shard present in **both** shapes is read once. A job that runs the blob reporter and this reporter
+together is an ordinary setup, and without the dedupe the merged report would carry two shard cards
+for one shard — doubling its share of the wall clock, the CPU total and the load spread. The JSON
+fragment wins: it is the one written with the reporter's real options, so its failure categories,
+owners and known issues survive the merge, which a blob cannot carry. A superseded blob still costs
+the disk its extracted `resources/*` leave behind, and nothing else.
+
+Playwright's blob reporter clears its output directory at the start of a run, so the second shard
+of a matrix into a shared directory needs `PWTEST_BLOB_DO_NOT_REMOVE=1` — otherwise it deletes the
+first shard's archive before writing its own.
 
 The merged run's wall time is the **longest** shard — parallel jobs overlapped, so summing them
 would overstate the run by a factor of the shard count. Merged history counters are recomputed from
@@ -469,27 +561,42 @@ _Generated by [playwright-summary-reporter](https://www.npmjs.com/package/playwr
 
 `examples/demo-suite/` is a real Playwright suite that exercises every v3 surface: taxonomy tags,
 nested `test.step()` waterfalls, a deterministic flaky test, a visual-diff triple with generated
-PNGs, a skipped test, two failures sharing one root cause, and a credential printed to stdout that
-the reporter has to mask. It runs **two projects** — `chromium` and `firefox` — so the
-Cross-Browser Matrix and the per-project breakdown have real data.
+PNGs, a skipped test, two failures sharing one root cause, an attachment whose file is deleted
+before the report is written, and a credential printed to stdout that the reporter has to mask. It
+runs **two projects** — `chromium` and `firefox` — so the Cross-Browser Matrix and the per-project
+breakdown have real data.
 
 ```bash
 npx playwright test --config examples/demo-suite/playwright.config.ts               # red run
 DEMO_FIX_ALL=1 npx playwright test --config examples/demo-suite/playwright.config.ts  # green run
-npx playwright test --config examples/demo-suite/playwright.config.ts --shard=1/2
-npx playwright test --config examples/demo-suite/playwright.config.ts --shard=2/2
-node dist/merge.js examples/demo-suite/.artifacts/shards \
-  --html examples/demo-suite/.artifacts/merged.html \
-  --md examples/demo-suite/.artifacts/merged.md \
-  --history examples/demo-suite/.artifacts/.playwright-history.json
+
+# The merge proof goes through the blob reader, which is the path a team that already
+# uploads blob-report/ to CI actually uses.
+npx playwright test --config examples/demo-suite/playwright.shard.config.ts --shard=1/2
+PWTEST_BLOB_DO_NOT_REMOVE=1 npx playwright test \
+  --config examples/demo-suite/playwright.shard.config.ts --shard=2/2
+node dist/merge.js examples/demo-suite/.artifacts/shard-proof \
+  --html examples/demo-suite/.artifacts/shard-proof/merged.html \
+  --md examples/demo-suite/.artifacts/shard-proof/merged.md
 ```
 
-`node examples/demo-suite/verify-report.mjs <report.html>` then walks the report in headless
-Chromium over `file://` and asserts zero console errors, zero page errors, zero failed and zero
-remote requests, that every rendered number matches the embedded JSON, that raw secrets are absent
-from the DOM and from the AI Fix Prompt, that the Import Playwright JSON flow rebuilds a report
-offline, that Compare Runs and Export clean HTML work, and that no banned vocabulary leaked into
-any emitted file.
+`node examples/demo-suite/verify-report.mjs [path-to-html]` then walks the report in headless
+Chromium over `file://` and asserts, among ~230 checks: zero console errors, zero page errors, zero
+failed and zero remote requests; that every rendered number matches the embedded JSON; that the
+Readiness Score factors sum to the score on the chip and every Quality Gate rule is drawn with its
+expectation and actual; that raw secrets are absent from the DOM and from the AI Fix Prompt; that
+the diff slider's Expected / Actual chips name the visible side at 0 / 25 / 50 / 75 / 100%; that one
+pixel count is identical in the Error tab, the Attachments tab, the cluster card and the Markdown;
+that the lightbox zooms and Escape closes it before the drawer; that the video loads, carries a
+chapter per recorded step and seeks; that the trace downloads under a `.zip` name; that the missing
+attachment renders a fixed-aspect placeholder instead of a 404 link; that the shard arithmetic
+reconciles lane by lane; that the Import Playwright JSON flow rebuilds a report offline and that
+markup carried in an imported file renders as text instead of executing; and that no banned
+vocabulary leaked into any emitted file.
+
+`npm run bench:scale` is the other half: it builds a 10,000-test report, opens it in headless
+Chromium, and asserts the frame rate, the DOM node count, the boot time, the JS heap, and zero
+horizontal overflow at 375px in every section.
 
 The demo suite is **excluded from the published tarball**.
 
@@ -516,25 +623,42 @@ An honest inventory, so nothing in this README reads as a promise the code does 
   `file://` and asserted by `examples/demo-suite/verify-report.mjs`.
 - Release Verdict, Quality Gate, Readiness Score, root-cause fingerprints, Failure Clusters, the
   live Mute toggle, History Diff, quarantine candidates, Owner Load, Epic Health, severity cards,
-  per-shard summary and parallel speedup.
-- Parallel shard merge via `playwright-summary-merge`, including unioned history.
-- Secret redaction on every surface: stdout, stderr, network URLs, attachment previews, the AI Fix
-  Prompt and the Markdown.
+  per-shard summary, load spread and parallel speedup. The Readiness Score's factors and every
+  Quality Gate rule are rendered with their arithmetic, and the factors sum to the score on the chip.
+- A **virtualised Tests table** — 10,000 rows scroll at 60 fps with 23 rows in the DOM.
+  `npm run bench:scale` measures it in headless Chromium and asserts the frame rate.
+- **Copy-as-cURL** on every network row, quoting the URL and re-masking the credential.
+- **Scroll reset** on a section or run change, so a 10,000-row run never lands the reader
+  thousands of rows from the heading they asked for.
+- **Screenshot lightbox** — every inlined screenshot enlarges, with zoom in / out / reset, and
+  Escape closes the lightbox before the drawer underneath it.
+- **Visual diff** — Expected / Actual / Diff with a draggable and keyboard-operable slider, each
+  chip naming the share of its side that is actually visible, and **one** pixel count and ratio
+  rendered identically in the Error tab, the Attachments tab, the cluster card and the Markdown.
+- **Inline video player** — the recorded attempt's steps become chapters, with a duration readout and
+  a seek that really moves the element.
+- **Traces** — a download under the file's real `.zip` name, the local `show-trace` command, and an
+  "Open in Trace Viewer" link when the trace is served over HTTP(S).
+- The **missing-file placeholder** — an attachment whose file was gone at collection time keeps its
+  recorded path, renders a fixed-aspect "File unavailable" card, and never becomes a 404 link.
+- **Parallel shard merge** via `playwright-summary-reporter merge`, including unioned history,
+  Playwright blob reports as input, one lane per shard + worker slot, and a wall / CPU / speedup /
+  load-spread reconciliation that holds exactly.
+- Secret redaction on every surface: stdout, stderr, network URLs, cURL exports, attachment
+  previews, imported JSON, the AI Fix Prompt and the Markdown.
 - The v2 Markdown output, byte-for-byte, alongside the v3 document.
 
 **Present but not yet exercised by a real run**
 
-- **Video playback.** A video attachment is embedded and downloadable, but there is no in-report
-  player with chapters.
-- **Traces.** A trace is attached as a download, not opened in an in-report viewer.
+- Nothing in this list. Every surface above is driven by a real Playwright run in the demo suite and
+  asserted by `verify-report.mjs`.
 
 **Not implemented**
 
-- Virtualised rendering of the Tests table. At 10,000 tests the reporter builds the report in
-  roughly 80 ms, but the viewer still paginates at 100 rows rather than virtualising the list.
-- Copy-as-cURL from a network entry. The redaction helper exists; no button calls it yet.
-- Scroll position reset when changing section or run.
-- Screenshot zoom beyond the Expected/Actual diff slider.
+- **An embedded trace viewer.** The hosted Trace Viewer fetches the trace from the browser over
+  CORS, so it needs an HTTP(S) URL. A report opened from `file://` has none, and the panel says so
+  rather than offering a button that opens a tab showing a CORS error. Download and `show-trace`
+  always work.
 
 ## Migrating from v2
 
@@ -550,6 +674,7 @@ config to keep producing the same Markdown.
 | `showFailedTests`, `showFlakyTests`, `showSlowestTests`, `includeProjectBreakdown`, `includeChart`, `includeRerunCommand`, `includeAiPrompt`, `collapsibleDetails`, `maxErrorLength` | same | Unchanged, same defaults, same effect on the Markdown. |
 | — | `qualityGate`, `knownIssues`, `failureCategories`, `owners` | New. Absent by default, so a v2 config behaves exactly as before. |
 | — | `historyFile` / `historyDir` | New. Set `historyFile: false` to disable history entirely. |
+| `qualityGate.maxFailedTests` | `qualityGate.maxFailed` | Renamed. The old key is still accepted; `maxFailedTests` wins when both are set. |
 
 Two behaviour changes are worth knowing:
 
@@ -563,9 +688,26 @@ Two behaviour changes are worth knowing:
 - Console output is ANSI-stripped, redacted and capped at 50 KB (head and tail preserved).
 - Attachments are inlined as `data:<mime>;base64,…` while the total stays under
   `maxTotalInlineBytes`; past the budget they degrade to a POSIX relative path plus a size label.
+- An attachment whose file was gone at collection time is recorded as `absent`, not dropped: the
+  path stays in the report as text, the card renders a fixed-aspect placeholder, and nothing links
+  to a file that 404s.
+- An attachment outside the report's own directory keeps its absolute path as text. There is no
+  relative form a browser can resolve from `file://`, and a link that silently resolves against
+  the report directory is worse than no link.
+- An imported Playwright JSON is redacted before it is classified and fingerprinted, so the same
+  run produces the same `FP-XXXX` whether the reporter collected it or the viewer imported it.
+- The runner's layout never reaches the payload. `file`, `error.location.file`, the source snippet
+  *and* the stack trace are all workspace-relative, so a report merged across machines names no
+  `/Users/<someone>/…`. An out-of-tree path keeps its absolute form — there is no relative form
+  that still points at the file.
 - A corrupt history file, a missing `git`, or an attachment deleted between the run and the report
   never crash the run — the report degrades and the run completes.
 - A report is worth less than the run that produced it. Every output path is best-effort.
+- A video attachment Playwright names `video` is really `video.webm`, and a trace named `trace` is
+  really `trace.zip`. The download uses the recorded file name, because a `show-trace` handed a file
+  that is not a zip refuses to open it.
+- A trace is never rendered inline. The hosted Trace Viewer fetches the trace from the browser over
+  CORS, so the link only appears for an HTTP(S) trace; otherwise the panel states the precondition.
 
 ## Author
 

@@ -7,9 +7,17 @@
  * disagree.
  */
 export * from '../../src/shared/metrics';
+export {
+  formatPixelMismatch,
+  parsePixelMismatch,
+  samePixelMismatch,
+  type PixelMismatch,
+} from '../../src/shared/pixel-diff';
 export { serializeForScript } from '../../src/shared/payload';
-export { toPosix, quoteShellArg, testTarget } from '../../src/shared/paths';
+export { compactReport, expandReport } from '../../src/shared/compact';
+export { toPosix, quoteShellArg, testTarget, rerunCommandFor } from '../../src/shared/paths';
 export { normalizeSeverity, resolveTaxonomy } from '../../src/shared/taxonomy';
+export { redactCurl, redactDeep, redactSecrets, redactUrl } from '../../src/shared/redact';
 export {
   buildTestHistorySignal,
   findQuarantineCandidates,

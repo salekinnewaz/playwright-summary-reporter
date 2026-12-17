@@ -195,9 +195,9 @@ describe('resolveOptions', () => {
       openHtmlReport: 'never',
       maxInlineAttachmentBytes: 2 * 1024 * 1024,
       maxTotalInlineBytes: 15 * 1024 * 1024,
-      qualityGate: { maxBlockerFailures: 0, minPassRate: 90, failBuildOnBreach: false },
+      qualityGate: { maxBlockerClusters: 0, minPassRate: 90, failBuildOnBreach: false },
       failureCategories: [],
-      knownIssues: {},
+      knownIssues: [],
       owners: {},
 
       historyDir: '',
@@ -235,7 +235,7 @@ describe('resolveOptions', () => {
     const resolved = resolveOptions({ qualityGate: { minPassRate: 99 } });
 
     expect(resolved.qualityGate).toEqual({
-      maxBlockerFailures: 0,
+      maxBlockerClusters: 0,
       minPassRate: 99,
       failBuildOnBreach: false,
     });

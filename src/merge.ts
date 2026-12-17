@@ -1,15 +1,18 @@
 #!/usr/bin/env node
 /**
- * `playwright-summary-merge` — merges the shard fragments written by parallel
+ * `playwright-summary-reporter merge` — merges the inputs written by parallel
  * CI matrix jobs into one unified report.
  *
  * ```bash
- * playwright-summary-merge <shard-dir> \
+ * npx playwright-summary-reporter merge <input-dir> \
  *   [--html playwright-summary.html] \
  *   [--md playwright-summary.md] \
- *   [--history .playwright-history.json] \
+ *   [--history .playwright-history] \
  *   [--title "Nightly Regression"]
  * ```
+ *
+ * The input directory may hold this reporter's `shard-<n>-of-<m>.json`
+ * fragments, Playwright blob reports (`*.zip`), or a mix of both.
  */
 
 import * as fs from 'fs';
@@ -23,6 +26,7 @@ import { buildSlackPayload } from './outputs/slack';
 import { buildReport, enrichTests } from './report';
 import { readShardFragments, type ShardFragment } from './shards';
 import { computePassRate, isFailureOutcome } from './shared/metrics';
+import type { AttachmentBudget } from './collector';
 import type {
   HistoryFile,
   ShardSummary,
@@ -30,7 +34,7 @@ import type {
   SummaryReport,
   TestRecord,
 } from './types';
-import { compileFailureCategories } from './utils';
+import { compileFailureCategories, DEFAULT_OPTIONS, reviveKnownIssues } from './utils';
 
 /** Parsed CLI arguments. */
 export interface MergeOptions {
@@ -44,13 +48,16 @@ export interface MergeOptions {
 }
 
 /** The `--help` text. */
-const USAGE = `playwright-summary-merge <shard-dir> [options]
+const USAGE = `playwright-summary-reporter merge <input-dir> [options]
+
+  <input-dir> holds the shard fragments this reporter writes
+  (shard-<n>-of-<m>.json), Playwright blob reports (*.zip), or both.
 
 Options:
   --html <file>      Path of the merged HTML report (default: playwright-summary.html)
   --no-html          Skip the HTML report
   --md <file>        Path of the merged Markdown summary (default: playwright-summary.md)
-  --history <file>   Path of the history file (default: .playwright-history.json)
+  --history <path>   History directory, or a .json file (default: .playwright-history.json)
   --no-history       Skip reading and writing history
   --title <text>     Override the report title
   --pr <file>        Write the PR comment body to <file>
@@ -58,7 +65,14 @@ Options:
   --help             Show this message
 `;
 
-/** Parses `process.argv`-style arguments. */
+/**
+ * Parses `process.argv`-style arguments.
+ *
+ * A leading `merge` token is dropped so the CLI works both as
+ * `playwright-summary-reporter merge <dir>` and as the standalone
+ * `playwright-summary-merge <dir>` bin. A directory literally named `merge`
+ * therefore has to be written `./merge`.
+ */
 export function parseArgs(argv: string[]): MergeOptions {
   const options: MergeOptions = {
     shardDir: '',
@@ -67,8 +81,10 @@ export function parseArgs(argv: string[]): MergeOptions {
     history: '.playwright-history.json',
   };
 
-  for (let index = 0; index < argv.length; index += 1) {
-    const arg = argv[index];
+  const args = argv[0] === 'merge' ? argv.slice(1) : argv;
+
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
 
     switch (arg) {
       case '--help':
@@ -77,28 +93,28 @@ export function parseArgs(argv: string[]): MergeOptions {
         process.exit(0);
         break;
       case '--html':
-        options.html = argv[++index] ?? options.html;
+        options.html = args[++index] ?? options.html;
         break;
       case '--no-html':
         options.html = false;
         break;
       case '--md':
-        options.md = argv[++index] ?? options.md;
+        options.md = args[++index] ?? options.md;
         break;
       case '--history':
-        options.history = argv[++index] ?? options.history;
+        options.history = args[++index] ?? options.history;
         break;
       case '--no-history':
         options.history = false;
         break;
       case '--title':
-        options.title = argv[++index];
+        options.title = args[++index];
         break;
       case '--pr':
-        options.prComment = argv[++index];
+        options.prComment = args[++index];
         break;
       case '--slack':
-        options.slack = argv[++index];
+        options.slack = args[++index];
         break;
       default:
         if (arg && !arg.startsWith('-') && !options.shardDir) {
@@ -245,10 +261,13 @@ export function mergeFragments(
     },
     environment,
     thresholds: base?.options.qualityGate ?? {
-      maxBlockerFailures: 0,
+      maxBlockerClusters: 0,
       minPassRate: 90,
     },
-    knownIssues: {},
+    // The fragments were written by the live reporter, which already resolved
+    // the option into its normalised form. Reviving them here keeps a pattern
+    // match working across the merge instead of only inside one shard.
+    knownIssues: reviveKnownIssues(base?.options.knownIssues),
     customCategories,
     options: base?.options ?? DEFAULT_REPORT_OPTIONS,
     shards,
@@ -271,10 +290,55 @@ const DEFAULT_REPORT_OPTIONS: SummaryReport['options'] = {
   includeRerunCommand: true,
   includeChart: true,
   collapsibleDetails: false,
-  qualityGate: { maxBlockerFailures: 0, minPassRate: 90 },
+  qualityGate: { maxBlockerClusters: 0, minPassRate: 90 },
   failureCategories: [],
+  knownIssues: [],
   theme: 'dark',
 };
+
+/**
+ * Resolves `--history` into a file path.
+ *
+ * The v3 CLI documents a *directory* — the history file is
+ * `.playwright-history.json` inside it — while a `.json` path keeps working for
+ * anyone who configured the pre-v3 form.
+ */
+export function resolveHistoryPath(history: string | false): string | false {
+  if (!history) {
+    return false;
+  }
+
+  if (/\.json$/i.test(history)) {
+    return history;
+  }
+
+  return path.join(history, '.playwright-history.json');
+}
+
+/**
+ * Where blob attachments are extracted, and the budget that governs inlining.
+ *
+ * Without an HTML report there is nothing for a relative link to resolve
+ * against, so nothing is extracted and nothing is inlined.
+ */
+function buildReadOptions(options: MergeOptions): { assetsDir?: string; budget?: AttachmentBudget } {
+  if (!options.html) {
+    return {};
+  }
+
+  const htmlPath = path.resolve(options.html);
+  const htmlDir = path.dirname(htmlPath);
+  const assetsDir = path.join(htmlDir, `${path.basename(htmlPath, path.extname(htmlPath))}-assets`);
+
+  return {
+    assetsDir,
+    budget: {
+      perFile: DEFAULT_OPTIONS.maxInlineAttachmentBytes,
+      remainingTotal: DEFAULT_OPTIONS.maxTotalInlineBytes,
+      htmlDir,
+    },
+  };
+}
 
 /** Builds the v2-shaped summary data for the merged run. */
 function toSummaryData(report: SummaryReport): SummaryData {
@@ -299,20 +363,23 @@ export function runMerge(argv: string[]): number {
   const options = parseArgs(argv);
 
   if (!options.shardDir) {
-    process.stderr.write(`Missing <shard-dir>.\n\n${USAGE}`);
+    process.stderr.write(`Missing <input-dir>.\n\n${USAGE}`);
 
     return 1;
   }
 
-  const fragments = readShardFragments(options.shardDir);
+  const fragments = readShardFragments(options.shardDir, buildReadOptions(options));
 
   if (fragments.length === 0) {
-    process.stderr.write(`No shard-*.json fragments found in ${path.resolve(options.shardDir)}\n`);
+    process.stderr.write(
+      `No shard-*.json fragments or *.zip blob reports found in ${path.resolve(options.shardDir)}\n`,
+    );
 
     return 1;
   }
 
-  const history = readHistory(options.history);
+  const historyPath = resolveHistoryPath(options.history);
+  const history = readHistory(historyPath);
   const report = mergeFragments(fragments, history, options);
 
   const markdown = formatSummary(toSummaryData(report));
@@ -366,19 +433,19 @@ export function runMerge(argv: string[]): number {
     );
   }
 
-  if (options.history) {
+  if (historyPath) {
     const merged = mergeHistories([
       history,
       ...fragments.map((fragment) => ({ version: 1 as const, runs: fragment.report.history })),
     ]);
 
-    writeHistory(options.history, merged);
+    writeHistory(historyPath, merged);
   }
 
   process.stdout.write(
     `${report.verdict.verdict} · Quality Gate ${report.qualityGate.passed ? 'PASS' : 'FAIL'} · ` +
       `Readiness Score ${report.readiness.score}/100 · ` +
-      `Pass Rate ${computePassRate(report.stats.passed, report.stats.failed, report.stats.flaky).toFixed(1)}% · ` +
+      `Pass Rate ${computePassRate(report.stats.passed, report.stats.failed, report.stats.flaky, report.stats.skipped).toFixed(1)}% · ` +
       `${fragments.length} shard(s) merged\n`,
   );
 

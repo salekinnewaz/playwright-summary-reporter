@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 
 import { DurationHistogram } from './charts';
 import { Chip, CopyButton, Empty, SectionHeader, TableWrap } from './ui';
@@ -16,7 +16,20 @@ import {
   type GroupBy,
   type SortBy,
 } from './lib';
-import { computePassRate, computeShardSpeedup } from './metrics';
+import {
+  computeLoadSpread,
+  computePassRate,
+  computeShardSpeedup,
+  formatPixelMismatch,
+  roundHalfUp,
+} from './metrics';
+import {
+  initialWindow,
+  TABLE_MIN_WIDTH,
+  TESTS_VIEWPORT_PX,
+  ROW_HEIGHT,
+  windowFor,
+} from '../../src/shared/virtual-window';
 import type { FailureCluster, SummaryReport, TestRecord } from './data';
 
 /* -------------------------------------------------------------------------- */
@@ -211,10 +224,21 @@ export function EpicTree({
 /* Tests                                                                       */
 /* -------------------------------------------------------------------------- */
 
+/** The fixed column widths, in pixels — the first column takes the rest. */
+const COLUMN_WIDTHS = {
+  status: 170,
+  project: 110,
+  owner: 150,
+  duration: 160,
+  history: 104,
+  actions: 168,
+} as const;
+
 /** The Tests explorer. */
 export function TestsView({
   tests,
   totalCount,
+  density,
   statusFilter,
   onStatusFilter,
   projectFilter,
@@ -240,6 +264,8 @@ export function TestsView({
 }: {
   tests: TestRecord[];
   totalCount: number;
+  /** The active density, as the app stores it — `comfortable` or `compact`. */
+  density: string;
   statusFilter: string;
   onStatusFilter: (value: string) => void;
   projectFilter: string;
@@ -263,16 +289,48 @@ export function TestsView({
   onDeleteView: (index: number) => void;
   searchInputRef?: React.RefObject<HTMLInputElement | null>;
 }): React.ReactElement {
-  const [page, setPage] = useState(0);
-  const pageSize = 100;
+  const rowHeight = density === 'compact' ? ROW_HEIGHT.compact : ROW_HEIGHT.comfortable;
 
   const grouped = useMemo(() => groupTests(sortTests(tests, sortBy, 1), groupBy), [tests, sortBy, groupBy]);
   const flat = useMemo(() => grouped.flatMap(([, rows]) => rows), [grouped]);
-  const pageCount = Math.max(1, Math.ceil(flat.length / pageSize));
-  const safePage = Math.min(page, pageCount - 1);
-  const visible = flat.slice(safePage * pageSize, safePage * pageSize + pageSize);
 
-  const visibleIds = useMemo(() => new Set(visible.map((test) => test.testId)), [visible]);
+  const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const [range, setRange] = useState(() => initialWindow(rowHeight, flat.length));
+
+  /**
+   * A new result set starts at the top.
+   *
+   * Filters, search, sort and grouping all produce a different `flat` array, and
+   * leaving the scroller parked at, say, row 9,000 of a result set that now has
+   * 12 rows would paint an empty table until the user scrolls back up.
+   */
+  useEffect(() => {
+    const scroller = scrollerRef.current;
+
+    if (scroller) {
+      scroller.scrollTop = 0;
+    }
+
+    setRange(initialWindow(rowHeight, flat.length));
+  }, [flat, rowHeight]);
+
+  const onScroll = useCallback(
+    (event: React.UIEvent<HTMLDivElement>) => {
+      const { start, end } = windowFor(event.currentTarget.scrollTop, rowHeight, flat.length);
+
+      // Returning the identical object bails out of the re-render, so a scroll
+      // that stays inside one row costs nothing — only crossing a row boundary
+      // produces a new window.
+      setRange((current) => (current.start === start && current.end === end ? current : { start, end }));
+    },
+    [flat.length, rowHeight],
+  );
+
+  const start = Math.min(range.start, Math.max(0, flat.length - 1));
+  const end = Math.min(Math.max(start, range.end), flat.length);
+  const rows = flat.slice(start, end);
+  const topPad = start * rowHeight;
+  const bottomPad = Math.max(0, (flat.length - end) * rowHeight);
 
   return (
     <section className="card">
@@ -280,14 +338,9 @@ export function TestsView({
         title="Tests"
         subtitle={`${flat.length} of ${totalCount} test(s) matching the current filters.`}
         actions={
-          <>
-            <button type="button" className="btn" onClick={() => onSaveView(`View ${savedViews.length + 1}`)}>
-              Save view
-            </button>
-            <button type="button" className="btn btn-ghost" onClick={() => setPage(0)}>
-              Reset page
-            </button>
-          </>
+          <button type="button" className="btn" onClick={() => onSaveView(`View ${savedViews.length + 1}`)}>
+            Save view
+          </button>
         }
       />
 
@@ -297,10 +350,7 @@ export function TestsView({
           type="search"
           placeholder="Search tests, files, errors…"
           value={search}
-          onChange={(event) => {
-            onSearch(event.target.value);
-            setPage(0);
-          }}
+          onChange={(event) => onSearch(event.target.value)}
           aria-label="Search tests"
           style={{ minWidth: 220, flex: '1 1 220px' }}
           data-testid="tests-search"
@@ -383,107 +433,145 @@ export function TestsView({
       {flat.length === 0 ? (
         <Empty title="No tests match" detail="Loosen a filter or clear the search box." />
       ) : (
-        <TableWrap maxHeight={640}>
-          <table className="data">
-            <thead>
-              <tr>
-                <th className="sticky-col">Test</th>
-                <th>Status</th>
-                <th>Project</th>
-                <th>Owner</th>
-                <th>Duration</th>
-                <th>History</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {visible.map((test) => (
-                <tr key={test.testId} data-testid={`test-row-${test.testId}`}>
-                  <td className="sticky-col" style={{ maxWidth: 360 }}>
-                    <button
-                      type="button"
-                      className="btn-ghost"
-                      onClick={() => onOpenTest(test.testId)}
-                      style={{
-                        border: 'none',
-                        background: 'none',
-                        color: 'inherit',
-                        cursor: 'pointer',
-                        textAlign: 'left',
-                        padding: 0,
-                        font: 'inherit',
-                        wordBreak: 'break-word',
-                      }}
-                    >
-                      {test.title}
-                    </button>
-                    <div className="t-meta mono">
-                      {test.file}:{test.line}
-                    </div>
-                  </td>
-                  <td>
-                    <span className={outcomeChip(test.outcome)}>{outcomeLabel(test.outcome)}</span>
-                    {test.fingerprint ? (
-                      <div className="t-meta mono" style={{ marginTop: 4 }}>
-                        {test.fingerprint}
-                      </div>
-                    ) : null}
-                  </td>
-                  <td>{test.project}</td>
-                  <td style={{ whiteSpace: 'normal', wordBreak: 'break-word' }}>{test.owner}</td>
-                  <td className="num">{formatDuration(test.totalDurationMs)}</td>
-                  <td>
-                    {test.history ? (
-                      <span className="spark" title={test.history.last7Outcomes.join(' → ')}>
-                        {[...Array<string>(Math.max(0, 7 - test.history.last7Outcomes.length)).fill('none'), ...test.history.last7Outcomes].map(
-                          (outcome, index) => (
-                            <i
-                              key={index}
-                              style={{
-                                background: outcome === 'none' ? 'var(--surface-3)' : outcomeColor(outcome as never),
-                              }}
-                            />
-                          ),
-                        )}
-                      </span>
-                    ) : (
-                      <span className="t-meta">—</span>
-                    )}
-                  </td>
-                  <td>
-                    <div style={{ display: 'flex', gap: 4 }}>
-                      <CopyButton value={test.rerunCommand} label="Rerun" />
-                      <CopyButton
-                        value={`${window.location.origin}${window.location.pathname}#/tests?test=${encodeURIComponent(test.testId)}`}
-                        label="Link"
-                      />
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </TableWrap>
-      )}
-
-      {pageCount > 1 ? (
-        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 12 }}>
-          <button type="button" className="btn" onClick={() => setPage((value) => Math.max(0, value - 1))} disabled={safePage === 0}>
-            Previous
-          </button>
-          <span className="num t-meta">
-            Page {safePage + 1} of {pageCount} · {visibleIds.size} shown
-          </span>
-          <button
-            type="button"
-            className="btn"
-            onClick={() => setPage((value) => Math.min(pageCount - 1, value + 1))}
-            disabled={safePage >= pageCount - 1}
+        <>
+          <div
+            className="table-wrap"
+            ref={scrollerRef}
+            onScroll={onScroll}
+            style={{ height: TESTS_VIEWPORT_PX, overflow: 'auto' }}
+            data-testid="tests-scroller"
           >
-            Next
-          </button>
-        </div>
-      ) : null}
+            <table
+              className="data vtable"
+              style={{ tableLayout: 'fixed', minWidth: TABLE_MIN_WIDTH }}
+              aria-rowcount={flat.length + 1}
+            >
+              <colgroup>
+                <col />
+                <col style={{ width: COLUMN_WIDTHS.status }} />
+                <col style={{ width: COLUMN_WIDTHS.project }} />
+                <col style={{ width: COLUMN_WIDTHS.owner }} />
+                <col style={{ width: COLUMN_WIDTHS.duration }} />
+                <col style={{ width: COLUMN_WIDTHS.history }} />
+                <col style={{ width: COLUMN_WIDTHS.actions }} />
+              </colgroup>
+              <thead>
+                <tr>
+                  <th className="sticky-col">Test</th>
+                  <th>Status</th>
+                  <th>Project</th>
+                  <th>Owner</th>
+                  <th>Duration</th>
+                  <th>History</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody>
+                {/*
+                  The two spacer rows are what make the scrollbar describe the
+                  whole result set while only `rows.length` `<tr>`s exist. They
+                  are decorative, so they are hidden from assistive tech — the
+                  real row count is already on the table as `aria-rowcount`.
+                */}
+                {topPad > 0 ? (
+                  <tr aria-hidden="true" style={{ height: topPad }}>
+                    <td colSpan={7} className="vtable-spacer" />
+                  </tr>
+                ) : null}
+
+                {rows.map((test, offset) => {
+                  const index = start + offset;
+                  const slower = test.history?.isSlower === true;
+
+                  return (
+                    <tr
+                      key={test.testId}
+                      style={{ height: rowHeight }}
+                      aria-rowindex={index + 2}
+                      data-testid={`test-row-${test.testId}`}
+                    >
+                      <td className="sticky-col">
+                        <div className="vtable-test">
+                          <button
+                            type="button"
+                            className="btn-ghost vtable-title"
+                            onClick={() => onOpenTest(test.testId)}
+                            title={test.title}
+                          >
+                            {test.title}
+                          </button>
+                          <span className="t-meta mono vtable-loc">
+                            {test.file}:{test.line}
+                          </span>
+                        </div>
+                      </td>
+                      <td>
+                        <span className={outcomeChip(test.outcome)}>{outcomeLabel(test.outcome)}</span>
+                        {test.fingerprint ? <span className="t-meta mono vtable-fp">{test.fingerprint}</span> : null}
+                      </td>
+                      <td>{test.project}</td>
+                      <td className="vtable-owner">{test.owner}</td>
+                      <td className="num">
+                        <span>{formatDuration(test.totalDurationMs)}</span>
+                        {slower && test.history ? (
+                          <span
+                            className="chip chip-timeout vtable-slow"
+                            title={`Slower than its 5-run median of ${formatDuration(test.history.medianDurationMs)}`}
+                          >
+                            +{roundHalfUp(test.history.durationDeltaPct, 1).toFixed(1)}%
+                          </span>
+                        ) : null}
+                      </td>
+                      <td>
+                        {test.history ? (
+                          <span
+                            className="dots"
+                            role="img"
+                            aria-label={`Last ${test.history.last7Outcomes.length} runs: ${test.history.last7Outcomes.join(', ')}`}
+                            title={test.history.last7Outcomes.join(' → ')}
+                          >
+                            {[...Array<string>(Math.max(0, 7 - test.history.last7Outcomes.length)).fill('none'), ...test.history.last7Outcomes].map(
+                              (outcome, dotIndex) => (
+                                <i
+                                  key={dotIndex}
+                                  style={{
+                                    background: outcome === 'none' ? 'var(--surface-3)' : outcomeColor(outcome as never),
+                                  }}
+                                />
+                              ),
+                            )}
+                          </span>
+                        ) : (
+                          <span className="t-meta">—</span>
+                        )}
+                      </td>
+                      <td>
+                        <div style={{ display: 'flex', gap: 4 }}>
+                          <CopyButton value={test.rerunCommand} label="Rerun" />
+                          <CopyButton
+                            value={`${window.location.origin}${window.location.pathname}#/tests?test=${encodeURIComponent(test.testId)}`}
+                            label="Link"
+                          />
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
+
+                {bottomPad > 0 ? (
+                  <tr aria-hidden="true" style={{ height: bottomPad }}>
+                    <td colSpan={7} className="vtable-spacer" />
+                  </tr>
+                ) : null}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="t-meta num" style={{ marginTop: 8 }} data-testid="tests-window">
+            Rows {start + 1}–{end} of {flat.length} rendered
+          </div>
+        </>
+      )}
     </section>
   );
 }
@@ -540,6 +628,17 @@ export function FailureClusters({
               <p className="t-body mono" style={{ margin: '10px 0 0', wordBreak: 'break-word' }}>
                 {cluster.signature}
               </p>
+
+              {cluster.pixelMismatch ? (
+                <p
+                  className="t-meta num"
+                  style={{ margin: '6px 0 0' }}
+                  data-testid={`cluster-pixel-${cluster.fingerprint}`}
+                >
+                  {formatPixelMismatch(cluster.pixelMismatch)}
+                  {cluster.pixelMismatchVaries ? ' · varies across members' : ''}
+                </p>
+              ) : null}
 
               <div className="table-wrap" style={{ marginTop: 12 }}>
                 <table className="data">
@@ -758,6 +857,7 @@ export function ShardCards({ report }: { report: SummaryReport }): React.ReactEl
   const { shards, stats } = report;
   const maxShardMs = shards.reduce((highest, shard) => Math.max(highest, shard.durationMs), 0);
   const speedup = computeShardSpeedup(stats.totalCpuMs, stats.wallTimeMs, maxShardMs);
+  const loadSpread = computeLoadSpread(shards.map((shard) => shard.totalTests));
 
   return (
     <section className="card">
@@ -767,11 +867,11 @@ export function ShardCards({ report }: { report: SummaryReport }): React.ReactEl
       />
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(200px, 1fr))', gap: 12 }}>
         {shards.map((shard) => (
-          <div key={`${shard.index}-${shard.total}`} className="card-2" style={{ padding: 14 }}>
+          <div key={`${shard.index}-${shard.total}`} className="card-2" style={{ padding: 14 }} data-testid={`shard-card-${shard.index}`}>
             <div className="t-meta">
               Shard {shard.index}/{shard.total}
             </div>
-            <div className="num t-card" style={{ marginTop: 4 }}>
+            <div className="num t-card" style={{ marginTop: 4 }} data-testid={`shard-duration-${shard.index}`}>
               {formatDuration(shard.durationMs)}
             </div>
             <div className="t-meta num">
@@ -787,6 +887,18 @@ export function ShardCards({ report }: { report: SummaryReport }): React.ReactEl
           </div>
           <div className="t-meta num">
             {formatDuration(stats.totalCpuMs)} CPU ÷ {formatDuration(speedup.safeWallMs)} wall
+          </div>
+        </div>
+
+        <div className="card-2" style={{ padding: 14 }}>
+          <div className="t-meta">Load spread</div>
+          <div className="num t-card" style={{ marginTop: 4 }} data-testid="load-spread">
+            {loadSpread.toFixed(1)}%
+          </div>
+          <div className="t-meta num">
+            {shards.length > 1
+              ? 'gap between the busiest and idlest shard, by test count'
+              : 'a single shard has nothing to spread'}
           </div>
         </div>
       </div>
@@ -822,18 +934,20 @@ export function WorkerGantt({
     <section className="card">
       <SectionHeader
         title="Worker Execution"
-        subtitle="The hatched segment is worker setup and teardown — tests + setup/teardown always equals the lane duration."
+        subtitle="The hatched segment is worker setup and teardown — tests + setup/teardown + idle always equals the lane duration."
       />
 
       <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
         {timeline.map((lane) => (
-          <div key={`${lane.shardIndex}-${lane.workerIndex}`}>
+          <div key={`${lane.shardIndex}-${lane.workerIndex}`} data-testid={`gantt-lane-${lane.shardIndex}-${lane.workerIndex}`}>
             <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
               <span className="t-meta num">
                 Worker {lane.workerIndex} · shard {lane.shardIndex}
+                {lane.restarts > 1 ? ` · ${lane.restarts} worker processes` : ''}
               </span>
               <span className="t-meta num">
-                {formatDuration(lane.testsMs)} tests + {formatDuration(lane.setupTeardownMs)} setup/teardown ={' '}
+                {formatDuration(lane.testsMs)} tests + {formatDuration(lane.setupTeardownMs)} setup/teardown
+                {lane.idleMs > 0 ? ` + ${formatDuration(lane.idleMs)} idle` : ''} ={' '}
                 {formatDuration(lane.durationMs)}
               </span>
             </div>
@@ -850,6 +964,18 @@ export function WorkerGantt({
                       style={{ left: `${left}%`, width: `${width}%` }}
                       title={`${segment.label} · ${formatDuration(segment.durationMs)}`}
                       data-testid="gantt-setup"
+                    />
+                  );
+                }
+
+                if (segment.kind === 'idle') {
+                  return (
+                    <div
+                      key={`idle-${index}`}
+                      className="gantt-seg gantt-seg-idle"
+                      style={{ left: `${left}%`, width: `${width}%` }}
+                      title={`${segment.label} · ${formatDuration(segment.durationMs)}`}
+                      data-testid="gantt-idle"
                     />
                   );
                 }
@@ -882,6 +1008,10 @@ export function WorkerGantt({
         <span className="t-meta" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
           <span className="swatch-setup" style={{ width: 16, height: 10, borderRadius: 2, display: 'inline-block' }} />
           setup / teardown
+        </span>
+        <span className="t-meta" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+          <span className="swatch-idle" style={{ width: 16, height: 10, borderRadius: 2, display: 'inline-block' }} />
+          idle
         </span>
         {(['passed', 'failed', 'flaky', 'skipped'] as const).map((outcome) => (
           <span key={outcome} className="t-meta" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>

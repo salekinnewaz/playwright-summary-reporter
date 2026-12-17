@@ -10,8 +10,10 @@ import {
   severityChip,
   titleCase,
 } from './lib';
+import { formatPixelMismatch, quoteShellArg, redactCurl } from './metrics';
+import { Lightbox, TracePanel, VideoPlayer } from './attachments';
 import { useDialogFocus } from './hooks';
-import type { Attachment, TestRecord, TestStep } from './data';
+import type { Attachment, NetworkEntry, TestRecord, TestStep } from './data';
 
 /** Flattens a step tree in render order. */
 function flatten(steps: TestStep[]): TestStep[] {
@@ -22,15 +24,25 @@ function flatten(steps: TestStep[]): TestStep[] {
 function StepWaterfall({
   steps,
   totalMs,
+  trimmed,
 }: {
   steps: TestStep[];
   totalMs: number;
+  trimmed?: boolean;
 }): React.ReactElement {
   const flat = useMemo(() => flatten(steps), [steps]);
   const max = Math.max(totalMs, ...flat.map((step) => step.durationMs), 1);
 
   if (flat.length === 0) {
-    return <p className="t-meta">No steps were recorded for this attempt.</p>;
+    // "Recorded none" and "did not carry any" are different claims, and the
+    // second is the true one for a test whose detail the report dropped.
+    return (
+      <p className="t-meta">
+        {trimmed
+          ? 'Step detail is not carried for tests that passed or were skipped.'
+          : 'No steps were recorded for this attempt.'}
+      </p>
+    );
   }
 
   return (
@@ -76,6 +88,11 @@ function StepWaterfall({
  * The slider position is held as a percentage in state and the overlay is
  * absolutely positioned, so dragging cannot change the layout — the container
  * keeps a fixed aspect ratio and nothing reflows.
+ *
+ * The two chips are derived from the position rather than fixed: at 100% the
+ * Expected image covers the frame and a static "Actual" chip would label a side
+ * that is not on screen. Each chip shows the share of the frame its side
+ * actually occupies, and disappears when that share is zero.
  */
 function VisualDiff({ test }: { test: TestRecord }): React.ReactElement {
   const expected = test.visualDiff?.expected;
@@ -126,6 +143,10 @@ function VisualDiff({ test }: { test: TestRecord }): React.ReactElement {
       />
     );
   }
+
+  const split = Math.round(position);
+  const expectedShare = split;
+  const actualShare = 100 - split;
 
   return (
     <div>
@@ -200,12 +221,24 @@ function VisualDiff({ test }: { test: TestRecord }): React.ReactElement {
           ↔
         </div>
 
-        <span className="chip chip-passed" style={{ position: 'absolute', top: 8, left: 8 }}>
-          Expected
-        </span>
-        <span className="chip chip-failed" style={{ position: 'absolute', top: 8, right: 8 }}>
-          Actual
-        </span>
+        {expectedShare > 0 ? (
+          <span
+            className="chip chip-passed"
+            style={{ position: 'absolute', top: 8, left: 8 }}
+            data-testid="diff-expected-chip"
+          >
+            Expected {expectedShare}%
+          </span>
+        ) : null}
+        {actualShare > 0 ? (
+          <span
+            className="chip chip-failed"
+            style={{ position: 'absolute', top: 8, right: 8 }}
+            data-testid="diff-actual-chip"
+          >
+            Actual {actualShare}%
+          </span>
+        ) : null}
       </div>
 
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginTop: 12 }}>
@@ -217,17 +250,18 @@ function VisualDiff({ test }: { test: TestRecord }): React.ReactElement {
           type="range"
           min={0}
           max={100}
-          value={Math.round(position)}
+          value={split}
           onChange={(event) => setPosition(Number(event.target.value))}
           onKeyDown={(event) => {
             if (event.key === 'ArrowLeft') setPosition((value) => Math.max(0, value - 5));
             if (event.key === 'ArrowRight') setPosition((value) => Math.min(100, value + 5));
           }}
           aria-label="Expected and actual split"
+          aria-valuetext={`Expected ${expectedShare}%, actual ${actualShare}%`}
           style={{ flex: 1 }}
         />
         <span className="num t-meta" style={{ minWidth: 48, textAlign: 'right' }}>
-          {Math.round(position)}%
+          {split}%
         </span>
       </div>
 
@@ -269,10 +303,44 @@ function OutcomeSparks({ outcomes }: { outcomes: string[] }): React.ReactElement
   );
 }
 
+/**
+ * Whether a recorded path can be used as an `href`.
+ *
+ * The collector stores a POSIX path relative to the HTML output directory when
+ * the attachment sits inside it, and falls back to the absolute path when it
+ * does not — an out-of-tree file has no relative form a browser can resolve
+ * from `file://`. Only the first shape is linkable; rendering an absolute path
+ * as an `href` would produce a link that silently resolves against the report's
+ * own directory and 404s, which is worse than showing the path as text.
+ */
+function linkablePath(value: string | undefined): string | undefined {
+  if (!value || /^[A-Za-z]:[\\/]/.test(value) || value.startsWith('/')) {
+    return undefined;
+  }
+
+  return value;
+}
+
 /** The attachment card. */
-function AttachmentCard({ attachment }: { attachment: Attachment }): React.ReactElement {
+function AttachmentCard({
+  attachment,
+  steps,
+  durationMs,
+  onZoom,
+}: {
+  attachment: Attachment;
+  steps: TestStep[];
+  durationMs: number;
+  onZoom: (attachment: Attachment) => void;
+}): React.ReactElement {
+  // An absent attachment keeps its recorded path — the path is the evidence that
+  // something *was* attached and where it used to live. It just cannot be a link:
+  // the file is gone, so an `href` would 404 and read as a broken report rather
+  // than as a cleaned-up artifact.
+  const href = attachment.kind === 'absent' ? undefined : linkablePath(attachment.path);
+
   return (
-    <div className="card-2" style={{ padding: 14 }}>
+    <div className="card-2" style={{ padding: 14 }} data-testid={`attachment-card-${attachment.name}`}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
         <span className="t-body" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
           {attachment.name}
@@ -281,21 +349,63 @@ function AttachmentCard({ attachment }: { attachment: Attachment }): React.React
       </div>
       <div className="t-meta" style={{ marginTop: 4 }}>
         {attachment.contentType}
-        {attachment.path ? ` · ${attachment.path}` : ''}
+        {href ? (
+          <>
+            {' · '}
+            <a href={href} target="_blank" rel="noreferrer">
+              {attachment.path}
+            </a>
+          </>
+        ) : attachment.path ? (
+          ` · ${attachment.path}`
+        ) : null}
       </div>
 
       {attachment.kind === 'image' && attachment.preview ? (
-        <img
-          src={attachment.preview}
-          alt={attachment.name}
-          style={{
-            marginTop: 8,
-            width: '100%',
-            borderRadius: 8,
-            border: '1px solid var(--border)',
-          }}
-        />
+        <div style={{ marginTop: 8 }}>
+          {/*
+            A thumbnail is a button, not a picture: the only way to read a
+            screenshot of a 1440×900 page is to enlarge it, and an inlined data
+            URL cannot be opened in a new tab — it exists only inside this page.
+          */}
+          <button
+            type="button"
+            onClick={() => onZoom(attachment)}
+            aria-label={`Enlarge ${attachment.name}`}
+            data-testid={`attachment-zoom-${attachment.name}`}
+            style={{
+              display: 'block',
+              width: '100%',
+              padding: 0,
+              border: 'none',
+              background: 'none',
+              cursor: 'zoom-in',
+            }}
+          >
+            <img
+              src={attachment.preview}
+              alt={attachment.name}
+              style={{
+                display: 'block',
+                width: '100%',
+                borderRadius: 8,
+                border: '1px solid var(--border)',
+              }}
+            />
+          </button>
+          <div className="t-meta" style={{ marginTop: 4 }}>
+            Click to enlarge
+          </div>
+        </div>
       ) : null}
+
+      {attachment.kind === 'video' ? (
+        <div style={{ marginTop: 8 }}>
+          <VideoPlayer attachment={attachment} steps={steps} durationMs={durationMs} />
+        </div>
+      ) : null}
+
+      {attachment.kind === 'trace' ? <TracePanel attachment={attachment} /> : null}
 
       {attachment.kind === 'text' && attachment.preview ? (
         <pre
@@ -314,6 +424,43 @@ function AttachmentCard({ attachment }: { attachment: Attachment }): React.React
         </pre>
       ) : null}
 
+      {/*
+        A missing file still occupies the space its screenshot would have.
+        Without a placeholder the card collapses to a one-line note, so a run
+        whose artifacts were cleaned up looks like a run that never attached
+        anything — and the reader has no way to tell the two apart. The aspect
+        ratio is fixed so an absent attachment cannot reflow the drawer.
+      */}
+      {attachment.kind === 'absent' ? (
+        <div
+          style={{
+            marginTop: 8,
+            aspectRatio: '16 / 10',
+            display: 'flex',
+            flexDirection: 'column',
+            alignItems: 'center',
+            justifyContent: 'center',
+            gap: 4,
+            border: '1px dashed var(--border-strong)',
+            borderRadius: 8,
+            background: 'var(--surface-3)',
+            color: 'var(--muted)',
+            textAlign: 'center',
+            padding: 12,
+          }}
+          data-testid="attachment-absent"
+        >
+          <span className="t-body">File unavailable</span>
+          <span className="t-meta">This attachment was not on disk when the report was written.</span>
+        </div>
+      ) : null}
+
+      {attachment.truncated ? (
+        <p className="t-meta" style={{ margin: '8px 0 0' }} data-testid="attachment-truncated">
+          This preview was cut at the report's text cap — open the file for the whole content.
+        </p>
+      ) : null}
+
       {attachment.note ? (
         <p className="t-meta" style={{ margin: '8px 0 0' }}>
           {attachment.note}
@@ -321,6 +468,23 @@ function AttachmentCard({ attachment }: { attachment: Attachment }): React.React
       ) : null}
     </div>
   );
+}
+
+/**
+ * The cURL a network row copies.
+ *
+ * A recorded request carries no headers and no body, so this is a *reproduction
+ * sketch*, not a replay: method and URL, with no invented `Origin`, no invented
+ * `Content-Type`, no invented credentials. Inventing them would make a copy
+ * that looks authoritative and silently fails differently from the real request.
+ *
+ * The URL is redacted again here rather than trusted from the payload. The
+ * reporter already masks it, but the viewer is a public artifact that also
+ * renders imported JSON — and a second, free pass is cheaper than the one case
+ * where a raw URL slips through and gets pasted into a bug tracker.
+ */
+function curlFor(entry: NetworkEntry): string {
+  return redactCurl(`curl -X ${entry.method} ${quoteShellArg(entry.url)}`);
 }
 
 /** The Test Detail slide-over drawer. */
@@ -333,6 +497,7 @@ export function TestDrawer({
 }): React.ReactElement {
   const [attemptIndex, setAttemptIndex] = useState(Math.max(0, test.attempts.length - 1));
   const [tab, setTab] = useState<'error' | 'console' | 'attachments' | 'history'>('error');
+  const [zoomed, setZoomed] = useState<Attachment | undefined>(undefined);
   const drawerRef = useRef<HTMLElement | null>(null);
 
   useDialogFocus(drawerRef);
@@ -340,6 +505,7 @@ export function TestDrawer({
   useEffect(() => {
     setAttemptIndex(Math.max(0, test.attempts.length - 1));
     setTab('error');
+    setZoomed(undefined);
   }, [test.testId, test.attempts.length]);
 
   const attempt = test.attempts[attemptIndex];
@@ -467,6 +633,19 @@ export function TestDrawer({
                 <Empty title="No error" detail="This test did not report an error message." />
               )}
 
+              {test.pixelMismatch ? (
+                <div>
+                  <div className="t-meta">Pixel mismatch</div>
+                  <div
+                    className="num t-body"
+                    style={{ marginTop: 6 }}
+                    data-testid="error-pixel-mismatch"
+                  >
+                    {formatPixelMismatch(test.pixelMismatch)}
+                  </div>
+                </div>
+              ) : null}
+
               {test.errorExpected || test.errorReceived ? (
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
                   <div>
@@ -542,7 +721,11 @@ export function TestDrawer({
                     Step waterfall · attempt {attempt.retry + 1} · {formatDuration(attempt.durationMs)}
                   </div>
                   <div style={{ marginTop: 8 }}>
-                    <StepWaterfall steps={attempt.steps} totalMs={attempt.durationMs} />
+                    <StepWaterfall
+                      steps={attempt.steps}
+                      totalMs={attempt.durationMs}
+                      trimmed={test.detailTrimmed}
+                    />
                   </div>
                 </div>
               ) : null}
@@ -630,6 +813,11 @@ export function TestDrawer({
                     </pre>
                   </div>
                 </>
+              ) : test.detailTrimmed ? (
+                <Empty
+                  title="Console output not carried"
+                  detail="This report omits console detail for tests that passed or were skipped, to keep the file openable at scale."
+                />
               ) : (
                 <Empty title="No console output" detail="This test wrote nothing to stdout or stderr." />
               )}
@@ -638,7 +826,9 @@ export function TestDrawer({
                 <div className="t-meta">Network</div>
                 {test.network.length === 0 ? (
                   <p className="t-meta" style={{ marginTop: 6 }}>
-                    No network requests were recorded for this test.
+                    {test.detailTrimmed
+                      ? 'Network detail is not carried for tests that passed or were skipped.'
+                      : 'No network requests were recorded for this test.'}
                   </p>
                 ) : (
                   <div className="table-wrap" style={{ marginTop: 6 }}>
@@ -649,6 +839,7 @@ export function TestDrawer({
                           <th>URL</th>
                           <th>Status</th>
                           <th>Duration</th>
+                          <th aria-label="Copy as cURL" />
                         </tr>
                       </thead>
                       <tbody>
@@ -660,6 +851,13 @@ export function TestDrawer({
                             </td>
                             <td className="num">{entry.status ?? '—'}</td>
                             <td className="num">{entry.durationMs ? `${entry.durationMs}ms` : '—'}</td>
+                            <td style={{ textAlign: 'right', whiteSpace: 'nowrap' }}>
+                              <CopyButton
+                                value={curlFor(entry)}
+                                label="cURL"
+                                title="Copy this request as a redacted cURL command"
+                              />
+                            </td>
                           </tr>
                         ))}
                       </tbody>
@@ -672,11 +870,41 @@ export function TestDrawer({
 
           {tab === 'attachments' ? (
             <div className="section-gap">
+              {test.pixelMismatch ? (
+                <div>
+                  <div className="t-meta">Pixel mismatch</div>
+                  <div
+                    className="num t-body"
+                    style={{ marginTop: 6 }}
+                    data-testid="attachments-pixel-mismatch"
+                  >
+                    {formatPixelMismatch(test.pixelMismatch)}
+                  </div>
+                </div>
+              ) : null}
+
               {test.attachments.length === 0 ? (
-                <Empty title="No attachments" detail="This test attached no files." />
+                test.detailTrimmed ? (
+                  <Empty
+                    title="Attachments not carried"
+                    detail="This report omits attachments for tests that passed or were skipped, to keep the file openable at scale."
+                  />
+                ) : (
+                  <Empty title="No attachments" detail="This test attached no files." />
+                )
               ) : (
                 test.attachments.map((attachment, index) => (
-                  <AttachmentCard key={`${attachment.name}-${index}`} attachment={attachment} />
+                  <AttachmentCard
+                    key={`${attachment.name}-${index}`}
+                    attachment={attachment}
+                    // Chapters come from the attempt that recorded the video,
+                    // not from whichever attempt the drawer is currently showing
+                    // — a video of attempt 1 with attempt 2's steps would seek to
+                    // timestamps that mean something else.
+                    steps={test.attempts[attachment.attemptIndex ?? 0]?.steps ?? []}
+                    durationMs={test.attempts[attachment.attemptIndex ?? 0]?.durationMs ?? attachment.sizeBytes ?? 0}
+                    onZoom={setZoomed}
+                  />
                 ))
               )}
             </div>
@@ -744,6 +972,16 @@ export function TestDrawer({
           ) : null}
         </div>
       </aside>
+
+      {/*
+        Rendered outside the `<aside>` on purpose. The drawer is an
+        `aria-modal` dialog with its own focus trap, and a lightbox nested
+        inside it would be a second dialog the trap does not know about —
+        Tab would walk the page behind it while the screen reader still says
+        "dialog". A sibling gets its own trap, and Escape closes the lightbox
+        first because its capture-phase handler runs before the drawer's.
+      */}
+      {zoomed ? <Lightbox attachment={zoomed} onClose={() => setZoomed(undefined)} /> : null}
     </>
   );
 }

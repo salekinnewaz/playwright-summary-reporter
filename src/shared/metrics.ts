@@ -35,25 +35,51 @@ export function isFailureOutcome(outcome: string): boolean {
 /** The inputs to a pass-rate computation. */
 export interface PassRateInput {
   passed: number;
+  /** Every failing execution — `failed` already folds in timed-out tests. */
   failed: number;
   flaky: number;
+  skipped: number;
 }
 
 /**
  * Pass rate over *executed* tests only.
  *
- * Skipped tests never reach this function because they are not part of the
- * denominator: `executed = passed + failed + flaky`, and a flaky test is a
- * distinct bucket rather than a pass. An empty run is 100% by definition —
- * nothing executed, nothing broke.
+ * ```text
+ * passRate = passed / (total - skipped) * 100
+ * ```
+ *
+ * `total - skipped` is written out rather than `passed + failed + flaky` because
+ * that is the definition a reader checks the report against: a skipped test is
+ * one the run never judged, so it must not move the rate either way. The two
+ * expressions are the same number — `total === passed + failed + flaky +
+ * skipped` is an invariant the reporter enforces — but only one of them says
+ * what the denominator *means*.
+ *
+ * `failed` is every failing execution, timed-out and interrupted tests
+ * included, so a timeout lowers the pass rate exactly as an assertion failure
+ * does. An empty run is 100% by definition — nothing executed, nothing broke.
  *
  * The result is **unrounded** so callers can compute deltas from true floats
  * and format once, at the edge.
  */
-export function computePassRate(passed: number, failed: number, flaky: number): number {
-  const executed = passed + failed + flaky;
+export function computePassRate(passed: number, failed: number, flaky: number, skipped = 0): number {
+  const total = passed + failed + flaky + skipped;
+  const executed = total - skipped;
 
   return executed > 0 ? (passed / executed) * 100 : 100;
+}
+
+/**
+ * The one rendering of the failed count, used by every surface.
+ *
+ * A timeout is a *kind* of failure, not a bucket of its own, so `stats.failed`
+ * already includes it. Printing the bare number hides that; printing the two
+ * buckets side by side implies they are separate and invites a reader to add
+ * them. `"200 failed (100 timed out)"` is the only form that is both complete
+ * and unambiguous, so it is produced here and nowhere else.
+ */
+export function formatFailedCount(failed: number, timedOut: number): string {
+  return timedOut > 0 ? `${failed} failed (${timedOut} timed out)` : `${failed} failed`;
 }
 
 /**
@@ -112,12 +138,27 @@ export function formatSignedCount(delta: number): string {
  * Normalises an error message so that two occurrences of the *same* root cause
  * produce the same string even when their incidental values differ.
  *
+ * - `2026-12-16T09:31:04.512Z` -> `<ts>`
+ * - `3f1a2b4c-…` -> `<uuid>`
+ * - `/tmp/playwright-artifacts-abc123/…` -> `<path>`
  * - `5000ms` -> `<N>ms`
  * - `1,234` and `1234` -> `<N>`
  * - `#order-8812` -> `#<id>`
+ *
+ * The order is deliberate: timestamps, UUIDs and temp paths are structural, so
+ * they are replaced *before* the generic number sweep turns their digits into
+ * `<N>` and leaves the separators behind.
  */
 export function normalizeErrorMessage(message: string): string {
   return message
+    // ISO-8601 timestamps, with or without a fractional part and offset.
+    .replace(/\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?/g, '<ts>')
+    // Clock times on their own, e.g. `09:31:04.512`.
+    .replace(/\b\d{1,2}:\d{2}:\d{2}(?:\.\d+)?\b/g, '<ts>')
+    // UUIDs, in every casing and brace form a tool might emit.
+    .replace(/\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b/g, '<uuid>')
+    // Per-run temp directories, which carry a random suffix.
+    .replace(/\/(?:tmp|var\/folders|private\/tmp)\/[^\s'"`)]+/g, '<path>')
     .replace(/\d+ms/g, '<N>ms')
     .replace(/\d+,\d+|\d+/g, '<N>')
     .replace(/#[a-zA-Z0-9_-]+/g, '#<id>')
@@ -161,23 +202,66 @@ export function failureFingerprint(category: string, errorMessage: string): stri
 
 /** The configurable quality-gate thresholds. */
 export interface QualityGateThresholds {
-  /** Maximum tolerated *unmuted* blocker failures. Default `0`. */
-  maxBlockerFailures: number;
+  /**
+   * Maximum tolerated *unmuted blocker root causes*, counted by cluster.
+   *
+   * A cluster is one `FP-XXXX` fingerprint, so one root cause that broke
+   * twenty tests is one blocker. Counting executions here is what makes a gate
+   * read `20 (max 0)` and stops a reviewer from finding the real number.
+   *
+   * Default `0`.
+   */
+  maxBlockerClusters: number;
+  /**
+   * Pre-v3 spelling of {@link maxBlockerClusters}, accepted for backward
+   * compatibility. It is an alias, not a second rule: setting either one sets
+   * the same cluster-counted threshold, and `maxBlockerClusters` wins when both
+   * are supplied.
+   */
+  maxBlockerFailures?: number;
   /** Minimum pass rate, in percent. Default `90`. */
   minPassRate: number;
-  /** Optional cap on flaky tests, as an absolute count. */
+  /** Optional cap on flaky tests, as an absolute execution count. */
   maxFlakyTests?: number;
   /** Optional cap on the flaky rate, in percent of executed tests. */
   maxFlakyRate?: number;
-  /** Optional cap on failed tests, as an absolute count. */
+  /** Optional cap on failed executions, as an absolute count. */
   maxFailedTests?: number;
+  /** v3 name for {@link maxFailedTests}. `maxFailedTests` wins when both are set. */
+  maxFailed?: number;
+  /** Optional cap on the wall time of the whole run, in milliseconds. */
+  maxDurationMs?: number;
+  /**
+   * Optional severity at which an unmuted root cause fails the gate on its
+   * own, regardless of {@link maxBlockerClusters}.
+   *
+   * Without it, a `critical` cluster is only ever counted towards the blocker
+   * cap if the team raised the cap — which means a team that allows one blocker
+   * silently allows unlimited criticals.
+   */
+  failOnBlockerSeverity?: SeverityName;
   /** Whether breaching the gate should fail the build. Default `false`. */
   failBuildOnBreach?: boolean;
 }
 
+/** The effective blocker cap, whichever spelling was supplied. */
+export function resolveMaxBlockerClusters(thresholds: QualityGateThresholds): number {
+  return typeof thresholds.maxBlockerClusters === 'number'
+    ? thresholds.maxBlockerClusters
+    : thresholds.maxBlockerFailures ?? 0;
+}
+
 /** A single evaluated quality-gate rule. */
 export interface QualityGateCheck {
-  id: 'blockers' | 'passRate' | 'flaky' | 'flakyRate' | 'failed' | 'globalError';
+  id:
+    | 'blockers'
+    | 'passRate'
+    | 'flaky'
+    | 'flakyRate'
+    | 'failed'
+    | 'duration'
+    | 'blockerSeverity'
+    | 'globalError';
   label: string;
   passed: boolean;
   /** Human readable expectation, e.g. `>= 90.0%`. */
@@ -195,15 +279,22 @@ export interface QualityGate {
 
 /** The inputs the gate evaluates. */
 export interface QualityGateInput {
-  /** Unmuted failures whose severity is `blocker`. */
-  unmutedBlockers: number;
+  /** Unmuted root causes whose severity is `blocker`, counted by cluster. */
+  unmutedBlockerClusters: number;
+  /**
+   * Unmuted root causes at or above {@link failOnBlockerSeverity}, counted by
+   * cluster. Only consulted when the threshold is configured.
+   */
+  unmutedClustersAtOrAbove?: number;
   /** Unrounded pass rate. */
   passRate: number;
   flaky: number;
   /** Unrounded flaky rate, in percent of executed tests. */
   flakyRatePct?: number;
-  /** Failed tests that are not covered by a muted known issue. */
+  /** Failed *executions* that are not covered by a muted known issue. */
   failed?: number;
+  /** Wall time of the whole run, in milliseconds. */
+  durationMs?: number;
   /** Whether Playwright raised an error outside any test (`onError`). */
   globalError?: boolean;
 }
@@ -211,23 +302,30 @@ export interface QualityGateInput {
 /**
  * Evaluates the quality gate.
  *
- * Only *unmuted* failures count — a known issue that has been muted is an
- * accepted risk, not a gate breach, so both the blocker check and the optional
- * `maxFailedTests` check receive the unmuted remainder. A global error is an
- * unconditional breach: a run that blew up outside a test has not proved
+ * **Every configured rule renders as a row.** A threshold that silently does
+ * nothing is indistinguishable from one that was never set, and a gate that
+ * hides a rule it evaluated cannot be audited — so the set of rows is a
+ * function of the configuration and nothing else.
+ *
+ * Only *unmuted* failures count: a known issue that has been muted is an
+ * accepted risk, not a gate breach, so the blocker check and the optional
+ * `maxFailedTests` check both receive the unmuted remainder. A global error is
+ * an unconditional breach — a run that blew up outside a test has not proved
  * anything.
  */
 export function evaluateQualityGate(
   thresholds: QualityGateThresholds,
   input: QualityGateInput,
 ): QualityGate {
+  const maxBlockerClusters = resolveMaxBlockerClusters(thresholds);
+
   const checks: QualityGateCheck[] = [
     {
       id: 'blockers',
-      label: 'Unmuted blocker failures',
-      passed: input.unmutedBlockers <= thresholds.maxBlockerFailures,
-      expectation: `<= ${thresholds.maxBlockerFailures}`,
-      actual: String(input.unmutedBlockers),
+      label: 'Unmuted blocker root causes',
+      passed: input.unmutedBlockerClusters <= maxBlockerClusters,
+      expectation: `<= ${maxBlockerClusters}`,
+      actual: String(input.unmutedBlockerClusters),
     },
     {
       id: 'passRate',
@@ -241,7 +339,7 @@ export function evaluateQualityGate(
   if (typeof thresholds.maxFlakyTests === 'number') {
     checks.push({
       id: 'flaky',
-      label: 'Flaky tests',
+      label: 'Flaky executions',
       passed: input.flaky <= thresholds.maxFlakyTests,
       expectation: `<= ${thresholds.maxFlakyTests}`,
       actual: String(input.flaky),
@@ -260,15 +358,48 @@ export function evaluateQualityGate(
     });
   }
 
-  if (typeof thresholds.maxFailedTests === 'number') {
+  // `maxFailedTests` is the pre-v3 spelling and wins when both are supplied,
+  // so a configuration that already set it keeps the exact threshold it had.
+  const maxFailed =
+    typeof thresholds.maxFailedTests === 'number'
+      ? thresholds.maxFailedTests
+      : typeof thresholds.maxFailed === 'number'
+        ? thresholds.maxFailed
+        : undefined;
+
+  if (typeof maxFailed === 'number') {
     const failed = input.failed ?? 0;
 
     checks.push({
       id: 'failed',
-      label: 'Failed tests',
-      passed: failed <= thresholds.maxFailedTests,
-      expectation: `<= ${thresholds.maxFailedTests}`,
+      label: 'Unmuted failed executions',
+      passed: failed <= maxFailed,
+      expectation: `<= ${maxFailed}`,
       actual: String(failed),
+    });
+  }
+
+  if (typeof thresholds.maxDurationMs === 'number') {
+    const durationMs = input.durationMs ?? 0;
+
+    checks.push({
+      id: 'duration',
+      label: 'Run duration',
+      passed: durationMs <= thresholds.maxDurationMs,
+      expectation: `<= ${formatDuration(thresholds.maxDurationMs)}`,
+      actual: formatDuration(durationMs),
+    });
+  }
+
+  if (thresholds.failOnBlockerSeverity) {
+    const offending = input.unmutedClustersAtOrAbove ?? 0;
+
+    checks.push({
+      id: 'blockerSeverity',
+      label: `Unmuted root causes at ${thresholds.failOnBlockerSeverity} or worse`,
+      passed: offending === 0,
+      expectation: '0',
+      actual: String(offending),
     });
   }
 
@@ -295,7 +426,7 @@ export function evaluateQualityGate(
 
 /** A single line of the transparent readiness-score breakdown. */
 export interface ReadinessFactor {
-  id: 'blockers' | 'regressions' | 'passRateGap' | 'flaky' | 'globalError';
+  id: 'blockers' | 'regressions' | 'passRateGap' | 'flaky';
   label: string;
   /** Always zero or negative — the score starts at 100 and only ever drops. */
   impact: number;
@@ -315,22 +446,40 @@ export interface ReadinessScore {
 
 /** The inputs to the readiness score. */
 export interface ReadinessInput {
-  unmutedBlockers: number;
-  unmutedNewFailures: number;
+  /** Unmuted root causes whose severity is `blocker`, counted by **cluster**. */
+  unmutedBlockerClusters: number;
+  /** Unmuted root causes that are new since the previous run, by **cluster**. */
+  newRegressionClusters: number;
   /** Unrounded pass rate. */
   passRate: number;
   /** Unrounded flaky rate, in percent. */
   flakyRatePct: number;
-  /** Whether Playwright raised an error outside any test (`onError`). */
-  hasGlobalError?: boolean;
 }
 
 /**
- * Computes the readiness score.
+ * Computes the readiness score from the one canonical formula.
  *
- * Every deduction is capped so that no single signal can zero the score on its
- * own, and every factor is returned with the arithmetic that produced it so
- * the UI can show its work.
+ * ```text
+ * score = max(0, 100
+ *   - min(40, unmutedBlockerClusters * 20)
+ *   - min(24, newRegressionClusters * 8)
+ *   - round((100 - passRate) * 0.8)
+ *   - min(15, round(flakyRatePct * 1.5)))
+ * ```
+ *
+ * This is the only definition in the package. The code, the UI, the Markdown,
+ * the Executive Brief, the docs and the tests all read it from here, so there
+ * is no second arithmetic to drift.
+ *
+ * **Blockers and regressions are counted by cluster, never by execution.** A
+ * root cause that broke twenty tests is one problem, not twenty, and a score
+ * that charged per execution would rank a single bad deploy below a flaky suite.
+ * Muted clusters are excluded before either count is taken: a known issue that
+ * has been accepted is not a deduction.
+ *
+ * Every deduction is capped so no single signal can zero the score on its own,
+ * and every factor carries the arithmetic that produced it — including its
+ * inputs — so the UI can show its work and a reader can check it by hand.
  */
 export function computeReadinessScore(input: ReadinessInput): ReadinessScore {
   // Negating a zero yields `-0`, which `JSON.stringify` writes as `0`. A report
@@ -338,79 +487,66 @@ export function computeReadinessScore(input: ReadinessInput): ReadinessScore {
   // off disk, so every deduction is normalised to positive zero.
   const deduction = (value: number): number => (value === 0 ? 0 : -value);
 
-  const blockerImpact = deduction(Math.min(40, input.unmutedBlockers * 20));
-  const regressionImpact = deduction(Math.min(24, input.unmutedNewFailures * 8));
+  const blockerImpact = deduction(Math.min(40, input.unmutedBlockerClusters * 20));
+  const regressionImpact = deduction(Math.min(24, input.newRegressionClusters * 8));
   const passRateImpact = deduction(roundHalfUp((100 - input.passRate) * 0.8, 0));
   const flakyImpact = deduction(Math.min(15, roundHalfUp(input.flakyRatePct * 1.5, 0)));
 
   const factors: ReadinessFactor[] = [
     {
       id: 'blockers',
-      label: 'Unmuted blocker failures',
+      label: 'Unmuted blocker root causes',
       impact: blockerImpact,
-      detail: `-min(40, ${input.unmutedBlockers} × 20) = ${blockerImpact}`,
+      detail: `-min(40, ${input.unmutedBlockerClusters} cluster${input.unmutedBlockerClusters === 1 ? '' : 's'} x 20) = ${blockerImpact}`,
     },
     {
       id: 'regressions',
-      label: 'New regressions',
+      label: 'New regression root causes',
       impact: regressionImpact,
-      detail: `-min(24, ${input.unmutedNewFailures} × 8) = ${regressionImpact}`,
+      detail: `-min(24, ${input.newRegressionClusters} cluster${input.newRegressionClusters === 1 ? '' : 's'} x 8) = ${regressionImpact}`,
     },
     {
       id: 'passRateGap',
       label: 'Pass-rate gap',
       impact: passRateImpact,
-      detail: `-round((100 - ${input.passRate.toFixed(2)}) × 0.8) = ${passRateImpact}`,
+      detail: `-round((100 - ${input.passRate.toFixed(2)}) x 0.8) = ${passRateImpact}`,
     },
     {
       id: 'flaky',
       label: 'Flaky instability',
       impact: flakyImpact,
-      detail: `-min(15, round(${input.flakyRatePct.toFixed(2)} × 1.5)) = ${flakyImpact}`,
+      detail: `-min(15, round(${input.flakyRatePct.toFixed(2)} x 1.5)) = ${flakyImpact}`,
     },
   ];
-
-  // A run-level error is not a scored signal — it is an unverified run. The
-  // factor is published so the arithmetic still closes, and the grade is capped
-  // at `Hold` by `readinessGrade` regardless of how high the score lands.
-  if (input.hasGlobalError) {
-    factors.push({
-      id: 'globalError',
-      label: 'Run-level error',
-      impact: 0,
-      detail: '0 (caps the grade at Hold — the run did not complete)',
-    });
-  }
 
   const raw = 100 + factors.reduce((sum, factor) => sum + factor.impact, 0);
   const score = Math.max(0, Math.min(100, raw));
 
   return {
     score,
-    grade: readinessGrade(score, input.unmutedBlockers, input.hasGlobalError === true),
+    grade: readinessGrade(score, input.unmutedBlockerClusters),
     factors,
   };
 }
 
 /**
- * A single unmuted blocker caps the grade at `Hold` no matter how high the
- * score is — a blocker is a release decision, not an arithmetic one. A
- * run-level error caps it too, for the same reason.
+ * Grades a score.
+ *
+ * A single unmuted blocker root cause caps the grade at `Hold` no matter how
+ * high the score lands — a blocker is a release decision, not an arithmetic
+ * one. The score is never capped for a run-level error: that is a verdict
+ * concern, and the verdict already holds the release unconditionally.
  */
-export function readinessGrade(
-  score: number,
-  unmutedBlockers: number,
-  hasGlobalError = false,
-): ReadinessGrade {
-  if (hasGlobalError) {
+export function readinessGrade(score: number, unmutedBlockerClusters: number): ReadinessGrade {
+  if (unmutedBlockerClusters > 0) {
     return 'Hold';
   }
 
-  if (unmutedBlockers === 0 && score >= 90) {
+  if (score >= 90) {
     return 'Ready';
   }
 
-  if (score >= 70 && unmutedBlockers === 0) {
+  if (score >= 70) {
     return 'Caution';
   }
 
@@ -428,7 +564,7 @@ export type ReleaseVerdictKind = 'SHIP IT' | 'HOLD RELEASE';
 export interface ReleaseVerdict {
   verdict: ReleaseVerdictKind;
   isReleaseSafe: boolean;
-  /** e.g. `3 unmuted root cause(s) blocking release`. */
+  /** e.g. `3 unmuted root causes blocking release`. */
   headline: string;
   /** e.g. `+1 muted known issue (FP-1A2B, ISSUE-123)`. Omitted when none. */
   subline?: string;
@@ -439,7 +575,9 @@ export interface ReleaseVerdict {
 /** The minimal cluster shape the verdict needs. */
 export interface VerdictClusterLike {
   fingerprint: string;
-  knownIssue?: { muted?: boolean; issueId?: string };
+  severity?: string;
+  isNew?: boolean;
+  knownIssue?: { muted?: boolean; issueId?: string; title?: string };
 }
 
 /**
@@ -449,13 +587,18 @@ export interface VerdictClusterLike {
  * Verdict card, the Executive Brief, the Failures view, the Markdown, the PR
  * comment and the Slack payload all carry byte-identical text.
  *
+ * The headline counts **root causes**, never executions: `"2 unmuted root
+ * causes blocking release"`. A run where one root cause broke twenty tests is
+ * one problem to fix, and a headline that said `20` would send a reviewer
+ * looking for twenty separate causes.
+ *
  * `hasGlobalError` is an unconditional hold: a run that raised an error outside
  * any test has not verified the suite, however green its test table looks.
  *
- * `mutedFailures` is the number of failures covered by a muted cluster. The
- * caller subtracts it so that muting a known issue releases the verdict exactly
- * as it releases the gate and the readiness score — a muted issue is an accepted
- * risk, not a blocker.
+ * `mutedFailures` is the number of failing *executions* covered by a muted
+ * cluster. The caller subtracts it so that muting a known issue releases the
+ * verdict exactly as it releases the gate and the readiness score — a muted
+ * issue is an accepted risk, not a blocker.
  */
 export function buildReleaseVerdict(
   clusters: VerdictClusterLike[],
@@ -467,24 +610,26 @@ export function buildReleaseVerdict(
   const unmuted = clusters.filter((cluster) => !cluster.knownIssue?.muted);
   const muted = clusters.filter((cluster) => cluster.knownIssue?.muted);
 
-  // `failedCount` is `stats.failed` — every failure, muted or not — so holding
-  // on it verbatim would keep the verdict at HOLD after a cluster was muted,
-  // while the gate and the readiness score had both already moved. What blocks
-  // a release is the *unmuted* remainder, which is what the caller subtracts.
+  // `failedCount` is `stats.failed` — every failing execution, muted or not —
+  // so holding on it verbatim would keep the verdict at HOLD after a cluster was
+  // muted, while the gate and the readiness score had both already moved. What
+  // blocks a release is the *unmuted* remainder, which is what the caller
+  // subtracts.
   const unmutedFailures = Math.max(0, failedCount - mutedFailures);
 
   const isReleaseSafe = qualityGatePassed && unmutedFailures === 0 && !hasGlobalError;
 
   const headline = isReleaseSafe
-    ? '0 unmuted root cause(s) blocking release'
+    ? '0 unmuted root causes blocking release'
     : hasGlobalError && unmuted.length === 0
       ? 'Run-level error blocked the run before the suite completed'
       : unmuted.length > 0 || unmutedFailures === 0
-        ? `${unmuted.length} unmuted root cause(s) blocking release`
+        ? `${unmuted.length} unmuted root cause${unmuted.length === 1 ? '' : 's'} blocking release`
         // Failures exist that no cluster covers — a test whose fingerprint is
         // absent from the cluster list. Counting root causes would understate
-        // them as zero, so the failures themselves are counted instead.
-        : `${unmutedFailures} unmuted failure(s) blocking release`;
+        // them as zero, so the executions themselves are counted instead, and
+        // the word "executions" is used so the unit is never in doubt.
+        : `${unmutedFailures} unmuted failing execution${unmutedFailures === 1 ? '' : 's'} blocking release`;
 
   const mutedDescriptors = muted.map((cluster) => {
     const issueId = cluster.knownIssue?.issueId;
@@ -493,7 +638,7 @@ export function buildReleaseVerdict(
   });
 
   const subline = muted.length > 0
-    ? `+${muted.length} muted known issue (${mutedDescriptors.join('; ')})`
+    ? `+${muted.length} muted known issue${muted.length === 1 ? '' : 's'} (${mutedDescriptors.join('; ')})`
     : undefined;
 
   return {
@@ -539,8 +684,10 @@ export interface ReleaseStateInput {
   flaky: number;
   /** Unrounded flaky rate, in percent. */
   flakyRatePct: number;
-  /** Total failed tests, muted or not — `stats.failed`. */
+  /** Total failing executions, muted or not — `stats.failed`. */
   failedCount: number;
+  /** Wall time of the whole run, in milliseconds, for `maxDurationMs`. */
+  durationMs?: number;
   thresholds: QualityGateThresholds;
   /** Whether Playwright raised an error outside any test (`onError`). */
   hasGlobalError?: boolean;
@@ -551,8 +698,10 @@ export interface ReleaseState {
   verdict: ReleaseVerdict;
   qualityGate: QualityGate;
   readiness: ReadinessScore;
-  unmutedBlockers: number;
-  unmutedNewFailures: number;
+  /** Unmuted blocker root causes, counted by cluster. */
+  unmutedBlockerClusters: number;
+  /** Unmuted root causes new since the previous run, counted by cluster. */
+  newRegressionClusters: number;
 }
 
 /**
@@ -563,6 +712,14 @@ export interface ReleaseState {
  * regression count, from the gate and from the verdict headline. Computing
  * them separately is how a report ends up claiming a gate passed while the
  * verdict still holds the release.
+ *
+ * Both scored counts are **clusters**, not executions, and both are read off
+ * `input.clusters` rather than off `failedTests`: the cluster list is the
+ * authoritative set of root causes, and a muted cluster is excluded from it by
+ * the same `knownIssue.muted` flag the verdict uses. `failedTests` is still
+ * needed for the execution-counted `maxFailedTests` rule, where executions are
+ * the honest unit, and for a failure whose fingerprint is absent from the
+ * cluster list entirely.
  *
  * The browser viewer calls this with a locally toggled mute set so the
  * interactive Mute button updates every number live.
@@ -575,38 +732,45 @@ export function computeReleaseState(input: ReleaseStateInput): ReleaseState {
   const isMuted = (test: ReleaseStateTest): boolean =>
     Boolean(test.fingerprint && mutedFingerprints.has(test.fingerprint));
 
-  const unmutedBlockers = input.failedTests.filter(
-    (test) => test.severity === 'blocker' && !isMuted(test),
+  const unmutedClusters = input.clusters.filter((cluster) => !cluster.knownIssue?.muted);
+
+  const unmutedBlockerClusters = unmutedClusters.filter(
+    (cluster) => cluster.severity === 'blocker',
   ).length;
 
-  const unmutedNewFailures = input.failedTests.filter(
-    (test) => test.regressionStatus === 'new-failure' && !isMuted(test),
-  ).length;
+  const newRegressionClusters = unmutedClusters.filter((cluster) => cluster.isNew === true).length;
+
+  const severityFloor = input.thresholds.failOnBlockerSeverity;
+
+  const unmutedClustersAtOrAbove = severityFloor
+    ? unmutedClusters.filter((cluster) => severityRank(cluster.severity ?? '') <= severityRank(severityFloor)).length
+    : 0;
 
   const hasGlobalError = input.hasGlobalError === true;
 
-  // Every failure the muted set covers, so the verdict and the `maxFailedTests`
-  // gate check stop counting an accepted risk as a breach. Derived from the
-  // failed tests rather than the clusters, because a test whose fingerprint is
-  // absent from the cluster list is unmuted by definition.
+  // Every failing execution the muted set covers, so the verdict and the
+  // `maxFailedTests` gate check stop counting an accepted risk as a breach.
+  // Derived from the failed tests rather than the clusters, because a test
+  // whose fingerprint is absent from the cluster list is unmuted by definition.
   const mutedFailures = input.failedTests.filter(isMuted).length;
   const unmutedFailures = Math.max(0, input.failedCount - mutedFailures);
 
   const qualityGate = evaluateQualityGate(input.thresholds, {
-    unmutedBlockers,
+    unmutedBlockerClusters,
+    ...(severityFloor ? { unmutedClustersAtOrAbove } : {}),
     passRate: input.passRate,
     flaky: input.flaky,
     flakyRatePct: input.flakyRatePct,
     failed: unmutedFailures,
+    ...(typeof input.durationMs === 'number' ? { durationMs: input.durationMs } : {}),
     ...(hasGlobalError ? { globalError: true } : {}),
   });
 
   const readiness = computeReadinessScore({
-    unmutedBlockers,
-    unmutedNewFailures,
+    unmutedBlockerClusters,
+    newRegressionClusters,
     passRate: input.passRate,
     flakyRatePct: input.flakyRatePct,
-    ...(hasGlobalError ? { hasGlobalError: true } : {}),
   });
 
   return {
@@ -619,8 +783,8 @@ export function computeReleaseState(input: ReleaseStateInput): ReleaseState {
     ),
     qualityGate,
     readiness,
-    unmutedBlockers,
-    unmutedNewFailures,
+    unmutedBlockerClusters,
+    newRegressionClusters,
   };
 }
 
@@ -662,6 +826,34 @@ export function computeShardSpeedup(totalCpuMs: number, wallTimeMs: number, maxS
     speedup: `${roundHalfUp(ratio, 2).toFixed(2)}×`,
     speedupRatio: ratio,
   };
+}
+
+/**
+ * How evenly the shards shared the work.
+ *
+ * `0` is a perfectly balanced split; the number is the gap between the busiest
+ * shard and the idlest one, expressed as a share of the busiest shard's test
+ * count. It is computed from **test counts**, not durations: a shard that ran
+ * three slow tests is not unbalanced merely because it took longer, and a
+ * reader looking at the shard cards is comparing how many tests each job was
+ * handed.
+ *
+ * A single shard is perfectly balanced by definition — there is nothing to
+ * spread — so it reports `0` rather than dividing by zero.
+ */
+export function computeLoadSpread(shardTestCounts: number[]): number {
+  if (shardTestCounts.length < 2) {
+    return 0;
+  }
+
+  const busiest = Math.max(...shardTestCounts);
+  const idlest = Math.min(...shardTestCounts);
+
+  if (busiest <= 0) {
+    return 0;
+  }
+
+  return roundHalfUp(((busiest - idlest) / busiest) * 100, 1);
 }
 
 /* -------------------------------------------------------------------------- */
@@ -722,4 +914,28 @@ export function median(values: number[]): number {
   }
 
   return ((sorted[middle - 1] ?? 0) + (sorted[middle] ?? 0)) / 2;
+}
+
+/**
+ * The 95th-percentile value of a list, by nearest-rank.
+ *
+ * Nearest-rank rather than interpolation, so the answer is always a duration
+ * that some test actually took — a KPI that reads `1.4s` when no test ran for
+ * `1.4s` is worse than one that is off by a few milliseconds.
+ */
+export function percentile(values: number[], fraction: number): number {
+  if (values.length === 0) {
+    return 0;
+  }
+
+  const sorted = [...values].sort((a, b) => a - b);
+  const rank = Math.ceil(fraction * sorted.length) - 1;
+  const index = Math.max(0, Math.min(sorted.length - 1, rank));
+
+  return sorted[index] ?? 0;
+}
+
+/** The 95th-percentile duration of a list, in milliseconds. */
+export function p95(values: number[]): number {
+  return percentile(values, 0.95);
 }

@@ -14,6 +14,7 @@ import {
   isFailureOutcome,
   normalizeSeverity,
   quoteShellArg,
+  redactDeep,
   resolveTaxonomy,
   testTarget,
   toPosix,
@@ -188,7 +189,13 @@ export function parsePlaywrightJson(source: string): PlaywrightJsonReport {
     throw new ImportError('That JSON file has no `suites` array — it is not a Playwright JSON report.');
   }
 
-  return parsed as PlaywrightJsonReport;
+  // Redacted here, on the raw file, rather than on the built report. The
+  // reporter masks at collection time — before classifying and before
+  // fingerprinting — so an imported run whose secret is masked *after*
+  // fingerprinting would produce a different `FP-XXXX` than the same run
+  // collected by the reporter. Redacting first also means nothing downstream
+  // has to remember to do it.
+  return redactDeep(parsed as PlaywrightJsonReport);
 }
 
 /** Flattens the suite tree into its specs, carrying the enclosing suite title. */
@@ -354,8 +361,8 @@ export function buildReportFromJson(json: PlaywrightJsonReport, title?: string):
     timestamp,
     context: { shards: { index: 1, total: 1 } },
     environment: buildEnvironment(json),
-    thresholds: { maxBlockerFailures: 0, minPassRate: 90 },
-    knownIssues: {},
+    thresholds: { maxBlockerClusters: 0, minPassRate: 90 },
+    knownIssues: [],
     customCategories,
     options: {
       showFailedTests: true,
@@ -369,8 +376,9 @@ export function buildReportFromJson(json: PlaywrightJsonReport, title?: string):
       includeRerunCommand: true,
       includeChart: true,
       collapsibleDetails: false,
-      qualityGate: { maxBlockerFailures: 0, minPassRate: 90 },
+      qualityGate: { maxBlockerClusters: 0, minPassRate: 90 },
       failureCategories: [],
+      knownIssues: [],
       theme: 'dark',
     },
     shards,

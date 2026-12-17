@@ -6,8 +6,10 @@ import {
   formatPassRate1,
   isFailureOutcome,
   median,
+  p95,
 } from './shared/metrics';
 import { failureFingerprint, normalizeErrorMessage } from './shared/metrics';
+import { samePixelMismatch } from './shared/pixel-diff';
 import { quoteShellArg, testTarget } from './shared/paths';
 import { rankSeverity } from './shared/severity';
 import { buildTestHistorySignal, findQuarantineCandidates } from './shared/history-signals';
@@ -18,6 +20,7 @@ import type {
   HistoryDiff,
   HistoryFile,
   HistoryRun,
+  KnownIssueEntry,
   NotRunTest,
   OwnerLoad,
   ProjectStats,
@@ -53,7 +56,8 @@ export interface BuildReportInput {
   context: Omit<RunContext, 'runNumber' | 'timestamp' | 'merged'>;
   environment: RunEnvironment;
   thresholds: QualityGateThresholdsData;
-  knownIssues: Record<string, { issueId?: string; issueUrl?: string; muted?: boolean; owner?: string }>;
+  /** Normalised known issues — see `normalizeKnownIssues`. */
+  knownIssues: KnownIssueEntry[];
   customCategories: CustomFailureCategory[];
   options: SummaryReport['options'];
   shards: ShardSummary[];
@@ -70,8 +74,14 @@ export interface BuildReportInput {
   notRunTests?: NotRunTest[];
 }
 
-/** The longest duration the report will show in the timeline, in ms. */
+/** The longest setup/teardown the Gantt will attribute to a single lane, in ms. */
+const MAX_SETUP_MS = 8_000;
+
+/** Label of the hatched setup/teardown segment. */
 const TIMELINE_SETUP_LABEL = 'setup / teardown';
+
+/** Label of the idle segment. */
+const TIMELINE_IDLE_LABEL = 'idle';
 
 /** Builds the project breakdown, sorted by project name. */
 export function buildProjectStats(tests: TestRecord[]): ProjectStats[] {
@@ -118,7 +128,7 @@ export function buildProjectStats(tests: TestRecord[]): ProjectStats[] {
 export function buildClusters(
   tests: TestRecord[],
   history: HistoryFile,
-  knownIssues: BuildReportInput['knownIssues'],
+  knownIssues: KnownIssueEntry[],
   customCategories: CustomFailureCategory[],
 ): FailureCluster[] {
   const failures = tests.filter((t) => isFailureOutcome(t.outcome));
@@ -139,6 +149,7 @@ export function buildClusters(
     const sample = members[0];
     const category = failureCategoryName(sample?.error, sample?.outcome ?? 'failed', customCategories);
     const signature = normalizeErrorMessage(sample?.error ?? '');
+    const sampleError = sample?.error ?? '';
 
     const firstSeenRun = findFirstSeenRun(history, fingerprint);
     const isNew = firstSeenRun === undefined;
@@ -149,8 +160,16 @@ export function buildClusters(
 
     const owner = members.find((test) => test.owner !== 'unassigned')?.owner ?? 'unassigned';
 
-    const knownIssue = knownIssues[fingerprint];
+    const knownIssue = matchKnownIssue(knownIssues, fingerprint, signature, sampleError);
     const muted = knownIssue?.muted === true;
+
+    // The cluster's pixel count is the sample member's, so the number on the
+    // card sits beside the error the card already shows. When the members
+    // disagree the card says so rather than printing a count no test reported.
+    const pixelMismatch = sample?.pixelMismatch;
+    const pixelMismatchVaries =
+      pixelMismatch !== undefined &&
+      members.some((test) => !samePixelMismatch(test.pixelMismatch, pixelMismatch));
 
     const rerunTargets = members.map(
       (test) => `${testTarget(test.file, test.line)} --project=${quoteShellArg(test.project)}`,
@@ -160,7 +179,7 @@ export function buildClusters(
       fingerprint,
       category,
       signature,
-      sampleError: sample?.error ?? '',
+      sampleError,
       count: members.length,
       tests: members.map((test) => test.testId),
       titles: members.map((test) => test.title),
@@ -168,9 +187,21 @@ export function buildClusters(
       files: [...new Set(members.map((test) => test.file))].sort(),
       severity: worstSeverity,
       owner: knownIssue?.owner ?? owner,
-      ...(knownIssue ? { knownIssue: { ...knownIssue, muted } } : {}),
+      ...(knownIssue
+        ? {
+            knownIssue: {
+              ...(knownIssue.issueId ? { issueId: knownIssue.issueId } : {}),
+              ...(knownIssue.issueUrl ? { issueUrl: knownIssue.issueUrl } : {}),
+              ...(knownIssue.title ? { title: knownIssue.title } : {}),
+              ...(knownIssue.owner ? { owner: knownIssue.owner } : {}),
+              muted,
+            },
+          }
+        : {}),
       isNew,
       ...(firstSeenRun !== undefined ? { firstSeenRun } : {}),
+      ...(pixelMismatch ? { pixelMismatch } : {}),
+      ...(pixelMismatchVaries ? { pixelMismatchVaries } : {}),
       rerunCommand: `npx playwright test ${rerunTargets.join(' ')}`,
       deepLink: `#/failures?cluster=${fingerprint}`,
     });
@@ -180,6 +211,42 @@ export function buildClusters(
     const bySeverity = rankSeverity(a.severity) - rankSeverity(b.severity);
 
     return bySeverity !== 0 ? bySeverity : b.count - a.count;
+  });
+}
+
+/**
+ * Finds the known issue covering a cluster, if any.
+ *
+ * An exact `fingerprint` always wins, because it is unambiguous. A `pattern`
+ * entry is only consulted when no fingerprint entry matched, and is tested
+ * against the normalised signature first and the raw error second — the raw
+ * error is what a team reads in their issue tracker, the signature is what
+ * stays stable across runs.
+ */
+function matchKnownIssue(
+  knownIssues: KnownIssueEntry[],
+  fingerprint: string,
+  signature: string,
+  sampleError: string,
+): KnownIssueEntry | undefined {
+  const byFingerprint = knownIssues.find((entry) => entry.fingerprint === fingerprint);
+
+  if (byFingerprint) {
+    return byFingerprint;
+  }
+
+  return knownIssues.find((entry) => {
+    if (!entry.pattern) {
+      return false;
+    }
+
+    const pattern = typeof entry.pattern === 'string' ? new RegExp(entry.pattern, 'i') : entry.pattern;
+
+    // A RegExp carrying the `g` flag is stateful across `test()` calls, so a
+    // fresh copy is used for every probe rather than mutating the user's.
+    const stateless = new RegExp(pattern.source, pattern.flags.replace(/[gy]/g, ''));
+
+    return stateless.test(signature) || stateless.test(sampleError);
   });
 }
 
@@ -274,19 +341,46 @@ export function buildQuarantine(tests: TestRecord[], history: HistoryFile): Quar
 /**
  * Builds the worker execution timeline.
  *
- * Each lane carries a hatched `setup / teardown` segment whose duration is
- * exactly `laneDuration - testsMs`, so the arithmetic a reader can do on the
- * Gantt always closes: tests + setup/teardown === lane duration.
+ * A lane is identified by **shard + worker slot**, never by worker process and
+ * never by slot alone:
+ *
+ * - Two shards both run a "worker 0". Keying on the slot alone would merge two
+ *   machines' workers into one lane and lose a whole shard's timeline.
+ * - Playwright's `workerIndex` counts worker *processes*, so a slot whose
+ *   process was replaced mid-run reports a new index. Keying on it would draw
+ *   one lane per restart and claim a parallelism the run never had. A restarted
+ *   worker is more segments on the same lane, and {@link TimelineLane.restarts}
+ *   says how many processes the slot ran.
+ *
+ * Offsets are measured from the start of the **shard** the lane belongs to. Two
+ * shards that ran as parallel CI jobs share no clock, so one global origin would
+ * place shard 2's first test before shard 1's.
+ *
+ * Every lane reconciles exactly:
+ *
+ * ```text
+ * testsMs + setupTeardownMs + idleMs === durationMs
+ * ```
+ *
+ * and its segments sum to the same number. Playwright reports no per-worker
+ * boot cost, so the unaccounted remainder is split between setup/teardown and
+ * idle. Setup/teardown is capped at {@link MAX_SETUP_MS} so a worker that spent
+ * its whole lane idle — a shard waiting on a slow fixture, a worker that booted
+ * and then had nothing left to run — does not render as one enormous hatched
+ * block that looks like real work. Whatever the cap leaves over is published as
+ * idle, which is the honest reading: time the worker was alive and not running
+ * a test.
  */
 export function buildTimeline(tests: TestRecord[], shardIndex: number): TimelineLane[] {
   if (tests.length === 0) {
     return [];
   }
 
-  const byWorker = new Map<number, TestRecord[]>();
+  /** Every lane, keyed by `shard::slot`. */
+  const byLane = new Map<string, { shardIndex: number; workerIndex: number; tests: TestRecord[] }>();
 
   for (const test of tests) {
-    // Playwright reports `workerIndex: -1` for a test that never actually ran —
+    // Playwright reports a negative slot for a test that never actually ran —
     // an interrupted run, or a test that was skipped before it reached a
     // worker. Those have no lane of their own: an empty zero-length lane would
     // render as a real row on the Gantt and break the wall-clock arithmetic.
@@ -294,21 +388,40 @@ export function buildTimeline(tests: TestRecord[], shardIndex: number): Timeline
       continue;
     }
 
-    const bucket = byWorker.get(test.workerIndex) ?? [];
+    // `test.shardIndex` is authoritative when the test carries one — a merged
+    // report holds tests from several shards. The argument is the fallback for
+    // a report whose tests were collected without sharding.
+    const shard = test.shardIndex ?? shardIndex;
+    const key = `${shard}::${test.workerIndex}`;
+    const lane = byLane.get(key) ?? { shardIndex: shard, workerIndex: test.workerIndex, tests: [] };
 
-    bucket.push(test);
-    byWorker.set(test.workerIndex, bucket);
+    lane.tests.push(test);
+    byLane.set(key, lane);
   }
 
-  if (byWorker.size === 0) {
+  if (byLane.size === 0) {
     return [];
   }
 
-  const runStart = Math.min(...tests.map((test) => test.startTime));
+  /** The earliest start time per shard — the origin every lane in it is drawn from. */
+  const runStartByShard = new Map<number, number>();
+
+  for (const lane of byLane.values()) {
+    const earliest = lane.tests.reduce((lowest, test) => Math.min(lowest, test.startTime), Infinity);
+    const current = runStartByShard.get(lane.shardIndex);
+
+    if (current === undefined || earliest < current) {
+      runStartByShard.set(lane.shardIndex, earliest);
+    }
+  }
+
   const lanes: TimelineLane[] = [];
 
-  for (const [workerIndex, workerTests] of [...byWorker.entries()].sort((a, b) => a[0] - b[0])) {
-    const ordered = [...workerTests].sort((a, b) => a.startTime - b.startTime);
+  for (const lane of [...byLane.values()].sort(
+    (a, b) => a.shardIndex - b.shardIndex || a.workerIndex - b.workerIndex,
+  )) {
+    const runStart = runStartByShard.get(lane.shardIndex) ?? 0;
+    const ordered = [...lane.tests].sort((a, b) => a.startTime - b.startTime);
     const firstStart = ordered[0]?.startTime ?? runStart;
     const laneStartOffset = Math.max(0, firstStart - runStart);
 
@@ -328,9 +441,11 @@ export function buildTimeline(tests: TestRecord[], shardIndex: number): Timeline
     );
 
     // The lane spans from its first test to its last test's end. Anything not
-    // covered by a test is worker boot + teardown.
+    // covered by a test is worker boot + teardown, or time the worker sat idle.
     const laneDuration = Math.max(lastEnd - laneStartOffset, testsMs);
-    const setupTeardownMs = Math.max(0, laneDuration - testsMs);
+    const unaccountedMs = Math.max(0, laneDuration - testsMs);
+    const setupTeardownMs = Math.min(unaccountedMs, MAX_SETUP_MS);
+    const idleMs = unaccountedMs - setupTeardownMs;
 
     segments.push({
       kind: 'setup-teardown',
@@ -339,13 +454,33 @@ export function buildTimeline(tests: TestRecord[], shardIndex: number): Timeline
       durationMs: setupTeardownMs,
     });
 
+    if (idleMs > 0) {
+      segments.push({
+        kind: 'idle',
+        label: TIMELINE_IDLE_LABEL,
+        startOffsetMs: laneStartOffset + setupTeardownMs,
+        durationMs: idleMs,
+      });
+    }
+
+    // Distinct worker processes on one slot. A slot whose process was never
+    // replaced reports one; anything higher is a restarted worker, drawn as
+    // more segments on this lane rather than as a lane of its own.
+    const processes = new Set(
+      ordered
+        .map((test) => test.workerProcessIndex)
+        .filter((index): index is number => typeof index === 'number'),
+    );
+
     lanes.push({
-      workerIndex,
-      shardIndex,
+      workerIndex: lane.workerIndex,
+      shardIndex: lane.shardIndex,
+      restarts: processes.size > 0 ? processes.size : 1,
       startOffsetMs: laneStartOffset,
       durationMs: laneDuration,
       testsMs,
       setupTeardownMs,
+      idleMs,
       segments,
     });
   }
@@ -395,7 +530,12 @@ export function buildEpics(tests: TestRecord[]): EpicHealth[] {
               return {
                 name: storyName,
                 ...storyCounts,
-                passRate: computePassRate(storyCounts.passed, storyCounts.failed, storyCounts.flaky),
+                passRate: computePassRate(
+                  storyCounts.passed,
+                  storyCounts.failed,
+                  storyCounts.flaky,
+                  storyCounts.skipped,
+                ),
               };
             })
             .sort((a, b) => a.name.localeCompare(b.name));
@@ -403,7 +543,12 @@ export function buildEpics(tests: TestRecord[]): EpicHealth[] {
           return {
             name: featureName,
             ...featureCounts,
-            passRate: computePassRate(featureCounts.passed, featureCounts.failed, featureCounts.flaky),
+            passRate: computePassRate(
+              featureCounts.passed,
+              featureCounts.failed,
+              featureCounts.flaky,
+              featureCounts.skipped,
+            ),
             stories,
           };
         })
@@ -412,7 +557,7 @@ export function buildEpics(tests: TestRecord[]): EpicHealth[] {
       return {
         name,
         ...counts,
-        passRate: computePassRate(counts.passed, counts.failed, counts.flaky),
+        passRate: computePassRate(counts.passed, counts.failed, counts.flaky, counts.skipped),
         features,
       };
     })
@@ -544,11 +689,14 @@ export function buildReport(input: BuildReportInput): SummaryReport {
   const notRunTests = input.notRunTests ?? [];
   const hasGlobalError = globalErrors.length > 0;
 
-  const passRate = computePassRate(counts.passed, counts.failed, counts.flaky);
+  const passRate = computePassRate(counts.passed, counts.failed, counts.flaky, counts.skipped);
   const executed = counts.passed + counts.failed + counts.flaky;
   const flakyRatePct = executed > 0 ? (counts.flaky / executed) * 100 : 0;
 
   const clusters = buildClusters(tests, input.history, input.knownIssues, input.customCategories);
+
+  const maxShardMs = input.shards.reduce((highest, shard) => Math.max(highest, shard.durationMs), 0);
+  const speedup = computeShardSpeedup(input.totalCpuMs, input.wallTimeMs, maxShardMs);
 
   const releaseState = computeReleaseState({
     clusters,
@@ -563,8 +711,12 @@ export function buildReport(input: BuildReportInput): SummaryReport {
     flaky: counts.flaky,
     flakyRatePct,
     failedCount: counts.failed,
+    durationMs: speedup.safeWallMs,
     thresholds: {
-      maxBlockerFailures: input.thresholds.maxBlockerFailures,
+      maxBlockerClusters:
+        typeof input.thresholds.maxBlockerClusters === 'number'
+          ? input.thresholds.maxBlockerClusters
+          : input.thresholds.maxBlockerFailures ?? 0,
       minPassRate: input.thresholds.minPassRate,
       ...(typeof input.thresholds.maxFlakyTests === 'number'
         ? { maxFlakyTests: input.thresholds.maxFlakyTests }
@@ -574,6 +726,14 @@ export function buildReport(input: BuildReportInput): SummaryReport {
         : {}),
       ...(typeof input.thresholds.maxFailedTests === 'number'
         ? { maxFailedTests: input.thresholds.maxFailedTests }
+        : typeof input.thresholds.maxFailed === 'number'
+          ? { maxFailed: input.thresholds.maxFailed }
+          : {}),
+      ...(typeof input.thresholds.maxDurationMs === 'number'
+        ? { maxDurationMs: input.thresholds.maxDurationMs }
+        : {}),
+      ...(typeof input.thresholds.failOnBlockerSeverity === 'string'
+        ? { failOnBlockerSeverity: input.thresholds.failOnBlockerSeverity }
         : {}),
       ...(typeof input.thresholds.failBuildOnBreach === 'boolean'
         ? { failBuildOnBreach: input.thresholds.failBuildOnBreach }
@@ -581,9 +741,6 @@ export function buildReport(input: BuildReportInput): SummaryReport {
     },
     ...(hasGlobalError ? { hasGlobalError: true } : {}),
   });
-
-  const maxShardMs = input.shards.reduce((highest, shard) => Math.max(highest, shard.durationMs), 0);
-  const speedup = computeShardSpeedup(input.totalCpuMs, input.wallTimeMs, maxShardMs);
 
   return {
     version: 3,
@@ -607,6 +764,7 @@ export function buildReport(input: BuildReportInput): SummaryReport {
       durationMs: speedup.safeWallMs,
       wallTimeMs: speedup.safeWallMs,
       totalCpuMs: input.totalCpuMs,
+      p95DurationMs: p95(tests.map((test) => test.totalDurationMs)),
     },
     tests,
     projects: buildProjectStats(tests),

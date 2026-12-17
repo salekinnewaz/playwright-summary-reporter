@@ -10,7 +10,7 @@ import {
   type GroupBy,
   type SortBy,
 } from './lib';
-import { computeReleaseState, isFailureOutcome, serializeForScript } from './metrics';
+import { compactReport, computeReleaseState, isFailureOutcome, serializeForScript } from './metrics';
 import { readReport, type FailureCluster, type SummaryReport, type TestRecord } from './data';
 import {
   CrossBrowserMatrix,
@@ -94,6 +94,7 @@ export function App(): React.ReactElement {
   const [savedViews, setSavedViews] = usePersistentState<SavedView[]>('psr.savedViews', []);
 
   const searchRef = useRef<HTMLInputElement | null>(null);
+  const mainRef = useRef<HTMLElement | null>(null);
   const pendingG = useRef(false);
 
   const section = resolveSection(route.path);
@@ -114,6 +115,25 @@ export function App(): React.ReactElement {
       document.title = `${report.title} — Run #${report.context.runNumber}`;
     }
   }, [report]);
+
+  /**
+   * A section or run change replaces the whole document below the fold, so
+   * keeping the old offset drops the reader into the middle of a page they
+   * never asked for — and on a 10,000-row run that is thousands of rows away
+   * from the heading naming what they are looking at.
+   *
+   * Only `section` and `report` are dependencies on purpose. Filtering the
+   * Tests table rewrites the query but not the path, and scrolling to the top
+   * on every keystroke would throw away the row the reader is scanning; the
+   * table's own scroller resets itself instead.
+   *
+   * Instant, not smooth: this is a re-render, not a journey. A smooth scroll
+   * across a tall page is a visible stall before the new section arrives.
+   */
+  useEffect(() => {
+    window.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+    mainRef.current?.scrollTo({ top: 0, left: 0, behavior: 'instant' });
+  }, [section, report]);
 
   /* ------------------------------------------------------------------ */
   /* Live release state                                                  */
@@ -175,6 +195,9 @@ export function App(): React.ReactElement {
       flaky: report.stats.flaky,
       flakyRatePct: report.stats.flakyRatePct,
       failedCount: report.stats.failed,
+      // The same clamped wall time the reporter fed its own gate, so the
+      // `maxDurationMs` row cannot flip between the payload and a live mute.
+      durationMs: report.stats.durationMs,
       thresholds: report.options.qualityGate,
       // Without this the live recompute would silently drop the global-error
       // force-HOLD, so muting a cluster on an interrupted run could flip the
@@ -363,14 +386,34 @@ export function App(): React.ReactElement {
     void copyText(renderExecutiveBrief(liveReport, clusters));
   }, [liveReport, clusters]);
 
-  const exportCleanHtml = useCallback(() => {
+  /**
+   * Writes the current view — including a live mute — back out as a report.
+   *
+   * The payload is re-compacted and re-gzipped rather than written verbatim:
+   * the export has to boot through the same loader the original did, and a
+   * 21MB JSON literal wedged into a document that expects base64 would either
+   * fail to parse or produce a file too large to open. Compressing in the
+   * browser uses the same streams the loader decompresses with, so the round
+   * trip is the one path that cannot disagree with itself.
+   */
+  const exportCleanHtml = useCallback(async () => {
     if (!liveReport) {
       return;
     }
 
+    const json = serializeForScript(compactReport(liveReport));
+    const stream = new Blob([json]).stream().pipeThrough(new CompressionStream('gzip'));
+    const bytes = new Uint8Array(await new Response(stream).arrayBuffer());
+
+    let binary = '';
+
+    for (let index = 0; index < bytes.length; index += 0x8000) {
+      binary += String.fromCharCode(...bytes.subarray(index, index + 0x8000));
+    }
+
     const html = document.documentElement.outerHTML.replace(
       /window\.__PLAYWRIGHT_SUMMARY_DATA__\s*=\s*[\s\S]*?;\s*<\/script>/,
-      `window.__PLAYWRIGHT_SUMMARY_DATA__ = ${serializeForScript(liveReport)};</script>`,
+      () => `window.__PLAYWRIGHT_SUMMARY_DATA__ = ${JSON.stringify(btoa(binary))};</script>`,
     );
 
     downloadText('playwright-summary.html', `<!doctype html>\n${html}`, 'text/html;charset=utf-8');
@@ -697,7 +740,7 @@ export function App(): React.ReactElement {
           </span>
         </div>
 
-        <main className="content section-gap" id="main-content" tabIndex={-1}>
+        <main className="content section-gap" id="main-content" tabIndex={-1} ref={mainRef}>
           {isBrief ? (
             <section className="card">
               <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 12 }}>
@@ -791,6 +834,7 @@ export function App(): React.ReactElement {
                 <TestsView
                   tests={filteredTests}
                   totalCount={liveReport.tests.length}
+                  density={density}
                   statusFilter={statusFilter}
                   onStatusFilter={(value) => setQuery({ status: value })}
                   projectFilter={projectFilter}

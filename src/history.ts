@@ -201,7 +201,7 @@ export function mergeHistories(histories: HistoryFile[]): HistoryFile {
         ...counts,
         // A shard only knows how long *it* took; the merged run is the longest.
         durationMs: Math.max(existing.durationMs, run.durationMs),
-        passRate: computePassRate(counts.passed, counts.failed, counts.flaky),
+        passRate: computePassRate(counts.passed, counts.failed, counts.flaky, counts.skipped),
       });
     }
   }

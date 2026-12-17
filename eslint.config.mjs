@@ -17,7 +17,12 @@ import tseslint from 'typescript-eslint';
 
 export default tseslint.config(
   {
-    ignores: ['dist/**', 'node_modules/**', 'coverage/**', 'viewer/dist/**', '**/*.d.ts'],
+    // `.live-install/` is a local-only harness: it installs the packed tarball
+    // into a throwaway consumer project, so it holds a vendored copy of the
+    // verifier, a generated `node_modules` tree and generated reports. None of
+    // it is committed, and linting it would fail `prepublishOnly` over a file
+    // that never ships.
+    ignores: ['dist/**', 'node_modules/**', 'coverage/**', 'viewer/dist/**', '**/*.d.ts', '.live-install/**'],
   },
   js.configs.recommended,
   ...tseslint.configs.recommended,

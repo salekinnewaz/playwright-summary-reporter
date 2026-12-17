@@ -121,7 +121,7 @@ describe('buildClusters', () => {
 
     enrichTests(tests, emptyHistory, undefined, NO_CATEGORIES);
 
-    const clusters = buildClusters(tests, emptyHistory, {}, NO_CATEGORIES);
+    const clusters = buildClusters(tests, emptyHistory, [], NO_CATEGORIES);
 
     expect(clusters).toHaveLength(1);
     expect(clusters[0]?.count).toBe(2);
@@ -135,7 +135,7 @@ describe('buildClusters', () => {
     ];
 
     enrichTests(tests, emptyHistory, undefined, NO_CATEGORIES);
-    expect(buildClusters(tests, emptyHistory, {}, NO_CATEGORIES)).toHaveLength(2);
+    expect(buildClusters(tests, emptyHistory, [], NO_CATEGORIES)).toHaveLength(2);
   });
 
   it('ignores passing, flaky and skipped tests', () => {
@@ -145,7 +145,7 @@ describe('buildClusters', () => {
       testRecord({ outcome: 'skipped', testId: 'chromium::c' }),
     ];
 
-    expect(buildClusters(tests, emptyHistory, {}, NO_CATEGORIES)).toEqual([]);
+    expect(buildClusters(tests, emptyHistory, [], NO_CATEGORIES)).toEqual([]);
   });
 
   it('takes the worst severity in the cluster', () => {
@@ -155,14 +155,14 @@ describe('buildClusters', () => {
     ];
 
     enrichTests(tests, emptyHistory, undefined, NO_CATEGORIES);
-    expect(buildClusters(tests, emptyHistory, {}, NO_CATEGORIES)[0]?.severity).toBe('blocker');
+    expect(buildClusters(tests, emptyHistory, [], NO_CATEGORIES)[0]?.severity).toBe('blocker');
   });
 
   it('marks a fingerprint never seen before as new', () => {
     const tests = [testRecord({ outcome: 'failed', error: 'boom' })];
 
     enrichTests(tests, emptyHistory, undefined, NO_CATEGORIES);
-    expect(buildClusters(tests, emptyHistory, {}, NO_CATEGORIES)[0]?.isNew).toBe(true);
+    expect(buildClusters(tests, emptyHistory, [], NO_CATEGORIES)[0]?.isNew).toBe(true);
   });
 
   it('reports the first run a fingerprint was seen in', () => {
@@ -179,7 +179,7 @@ describe('buildClusters', () => {
       ],
     };
 
-    const cluster = buildClusters(tests, history, {}, NO_CATEGORIES)[0];
+    const cluster = buildClusters(tests, history, [], NO_CATEGORIES)[0];
 
     expect(cluster?.isNew).toBe(false);
     expect(cluster?.firstSeenRun).toBe(1);
@@ -191,7 +191,7 @@ describe('buildClusters', () => {
     enrichTests(tests, emptyHistory, undefined, NO_CATEGORIES);
 
     const fingerprint = tests[0]?.fingerprint ?? '';
-    const cluster = buildClusters(tests, emptyHistory, { [fingerprint]: { issueId: 'ISSUE-7', muted: true } }, NO_CATEGORIES)[0];
+    const cluster = buildClusters(tests, emptyHistory, [{ fingerprint, issueId: 'ISSUE-7', muted: true }], NO_CATEGORIES)[0];
 
     expect(cluster?.knownIssue).toEqual({ issueId: 'ISSUE-7', muted: true });
   });
@@ -202,9 +202,47 @@ describe('buildClusters', () => {
     enrichTests(tests, emptyHistory, undefined, NO_CATEGORIES);
 
     const fingerprint = tests[0]?.fingerprint ?? '';
-    const cluster = buildClusters(tests, emptyHistory, { [fingerprint]: { owner: 'platform' } }, NO_CATEGORIES)[0];
+    const cluster = buildClusters(tests, emptyHistory, [{ fingerprint, owner: 'platform' }], NO_CATEGORIES)[0];
 
     expect(cluster?.owner).toBe('platform');
+  });
+
+  it('matches a known issue by pattern when no fingerprint was declared', () => {
+    const tests = [testRecord({ outcome: 'failed', error: 'net::ERR_CONNECTION_REFUSED at 127.0.0.1:5432' })];
+
+    enrichTests(tests, emptyHistory, undefined, NO_CATEGORIES);
+
+    const cluster = buildClusters(
+      tests,
+      emptyHistory,
+      [{ pattern: 'ERR_CONNECTION_REFUSED', issueId: 'NET-1', title: 'Local database is down', muted: true }],
+      NO_CATEGORIES,
+    )[0];
+
+    expect(cluster?.knownIssue).toEqual({
+      issueId: 'NET-1',
+      title: 'Local database is down',
+      muted: true,
+    });
+  });
+
+  it('lets an exact fingerprint win over a pattern that would also match', () => {
+    const tests = [testRecord({ outcome: 'failed', error: 'boom' })];
+
+    enrichTests(tests, emptyHistory, undefined, NO_CATEGORIES);
+
+    const fingerprint = tests[0]?.fingerprint ?? '';
+    const cluster = buildClusters(
+      tests,
+      emptyHistory,
+      [
+        { pattern: 'boom', issueId: 'PATTERN' },
+        { fingerprint, issueId: 'EXACT' },
+      ],
+      NO_CATEGORIES,
+    )[0];
+
+    expect(cluster?.knownIssue?.issueId).toBe('EXACT');
   });
 
   it('sorts worst severity first, then by size', () => {
@@ -215,7 +253,7 @@ describe('buildClusters', () => {
 
     enrichTests(tests, emptyHistory, undefined, NO_CATEGORIES);
 
-    const clusters = buildClusters(tests, emptyHistory, {}, NO_CATEGORIES);
+    const clusters = buildClusters(tests, emptyHistory, [], NO_CATEGORIES);
 
     expect(clusters[0]?.severity).toBe('blocker');
   });
@@ -228,7 +266,7 @@ describe('buildClusters', () => {
 
     enrichTests(tests, emptyHistory, undefined, NO_CATEGORIES);
 
-    const command = buildClusters(tests, emptyHistory, {}, NO_CATEGORIES)[0]?.rerunCommand ?? '';
+    const command = buildClusters(tests, emptyHistory, [], NO_CATEGORIES)[0]?.rerunCommand ?? '';
 
     expect(command).toContain('a.spec.ts:10 --project=chromium');
     expect(command).toContain('b.spec.ts:20 --project=chromium');
@@ -239,7 +277,7 @@ describe('buildClusters', () => {
 
     enrichTests(tests, emptyHistory, undefined, NO_CATEGORIES);
 
-    const cluster = buildClusters(tests, emptyHistory, {}, NO_CATEGORIES)[0];
+    const cluster = buildClusters(tests, emptyHistory, [], NO_CATEGORIES)[0];
 
     expect(cluster?.deepLink).toBe(`#/failures?cluster=${cluster?.fingerprint}`);
   });
@@ -343,7 +381,7 @@ describe('buildTimeline', () => {
     expect(lanes).toEqual([]);
   });
 
-  it('reconciles tests plus setup/teardown to the lane duration', () => {
+  it('reconciles tests, setup/teardown and idle to the lane duration', () => {
     const lanes = buildTimeline(
       [
         testRecord({ outcome: 'passed', startTime: 1000, totalDurationMs: 300 }),
@@ -355,11 +393,53 @@ describe('buildTimeline', () => {
     const lane = lanes[0];
 
     expect(lane?.testsMs).toBe(500);
-    expect(lane?.setupTeardownMs).toBe((lane?.durationMs ?? 0) - 500);
-    expect((lane?.testsMs ?? 0) + (lane?.setupTeardownMs ?? 0)).toBe(lane?.durationMs);
+    expect((lane?.testsMs ?? 0) + (lane?.setupTeardownMs ?? 0) + (lane?.idleMs ?? 0)).toBe(lane?.durationMs);
   });
 
-  it('groups tests into one lane per worker', () => {
+  it('keeps every segment inside the lane and summing to its duration', () => {
+    const lanes = buildTimeline(
+      [
+        testRecord({ outcome: 'passed', startTime: 0, totalDurationMs: 1_000 }),
+        testRecord({ outcome: 'passed', startTime: 4_000, totalDurationMs: 1_000, testId: 'chromium::b' }),
+      ],
+      1,
+    );
+
+    const lane = lanes[0];
+    const sum = (lane?.segments ?? []).reduce((total, segment) => total + segment.durationMs, 0);
+
+    expect(sum).toBe(lane?.durationMs);
+  });
+
+  it('caps setup/teardown and publishes the remainder as idle', () => {
+    // Two tests separated by a 60s gap: the lane is ~61s long, only 2s of which
+    // is a test. Worker boot cannot plausibly account for 59s of that.
+    const lanes = buildTimeline(
+      [
+        testRecord({ outcome: 'passed', startTime: 0, totalDurationMs: 1_000 }),
+        testRecord({ outcome: 'passed', startTime: 60_000, totalDurationMs: 1_000, testId: 'chromium::b' }),
+      ],
+      1,
+    );
+
+    const lane = lanes[0];
+
+    expect(lane?.setupTeardownMs).toBe(8_000);
+    expect(lane?.idleMs).toBe((lane?.durationMs ?? 0) - 2_000 - 8_000);
+    expect(lane?.segments.some((segment) => segment.kind === 'idle')).toBe(true);
+  });
+
+  it('omits the idle segment when there is nothing left over', () => {
+    const lanes = buildTimeline(
+      [testRecord({ outcome: 'passed', startTime: 0, totalDurationMs: 100 })],
+      1,
+    );
+
+    expect(lanes[0]?.idleMs).toBe(0);
+    expect(lanes[0]?.segments.some((segment) => segment.kind === 'idle')).toBe(false);
+  });
+
+  it('groups tests into one lane per worker slot', () => {
     const lanes = buildTimeline(
       [
         testRecord({ outcome: 'passed', workerIndex: 0, startTime: 0 }),
@@ -370,6 +450,106 @@ describe('buildTimeline', () => {
     );
 
     expect(lanes.map((lane) => lane.workerIndex)).toEqual([0, 1]);
+  });
+
+  it('keeps a restarted worker on one lane instead of drawing a lane per process', () => {
+    // Playwright's `workerIndex` is a monotonic counter over worker *processes*.
+    // A slot whose process was replaced reports two process indices for one
+    // lane — keying lanes on that number is what used to draw 14 lanes for a
+    // two-worker run.
+    const lanes = buildTimeline(
+      [
+        testRecord({ outcome: 'passed', workerIndex: 0, workerProcessIndex: 0, startTime: 0 }),
+        testRecord({ outcome: 'passed', workerIndex: 0, workerProcessIndex: 1, startTime: 2_000, testId: 'chromium::b' }),
+        testRecord({ outcome: 'passed', workerIndex: 0, workerProcessIndex: 2, startTime: 4_000, testId: 'chromium::c' }),
+      ],
+      1,
+    );
+
+    expect(lanes).toHaveLength(1);
+    expect(lanes[0]?.workerIndex).toBe(0);
+    expect(lanes[0]?.restarts).toBe(3);
+  });
+
+  it('reports one process for a slot that was never restarted', () => {
+    const lanes = buildTimeline(
+      [
+        testRecord({ outcome: 'passed', workerIndex: 0, workerProcessIndex: 0, startTime: 0 }),
+        testRecord({ outcome: 'passed', workerIndex: 0, workerProcessIndex: 0, startTime: 1_000, testId: 'chromium::b' }),
+      ],
+      1,
+    );
+
+    expect(lanes[0]?.restarts).toBe(1);
+  });
+
+  it('falls back to one process when the result carried no process index', () => {
+    const lanes = buildTimeline([testRecord({ outcome: 'passed', workerIndex: 0, startTime: 0 })], 1);
+
+    expect(lanes[0]?.restarts).toBe(1);
+  });
+
+  it('gives two shards their own lane for the same worker slot', () => {
+    // Both shards ran a "worker 0". Keying on the slot alone would merge two
+    // machines' workers into one lane and lose a whole shard's timeline.
+    const lanes = buildTimeline(
+      [
+        testRecord({ outcome: 'passed', workerIndex: 0, shardIndex: 1, startTime: 0 }),
+        testRecord({ outcome: 'passed', workerIndex: 0, shardIndex: 2, startTime: 0, testId: 'chromium::b' }),
+      ],
+      1,
+    );
+
+    expect(lanes.map((lane) => lane.shardIndex)).toEqual([1, 2]);
+    expect(lanes.map((lane) => lane.workerIndex)).toEqual([0, 0]);
+  });
+
+  it('measures each shard from its own origin, not a shared clock', () => {
+    // Two shards that ran as parallel CI jobs share no clock. One global origin
+    // would place shard 2's first test before shard 1's.
+    const lanes = buildTimeline(
+      [
+        testRecord({ outcome: 'passed', workerIndex: 0, shardIndex: 1, startTime: 1_000 }),
+        testRecord({ outcome: 'passed', workerIndex: 0, shardIndex: 2, startTime: 50_000, testId: 'chromium::b' }),
+      ],
+      1,
+    );
+
+    expect(lanes.map((lane) => lane.startOffsetMs)).toEqual([0, 0]);
+    expect(lanes[1]?.durationMs).toBe(1_000);
+  });
+
+  it('sorts lanes by shard, then by slot', () => {
+    const lanes = buildTimeline(
+      [
+        testRecord({ outcome: 'passed', workerIndex: 1, shardIndex: 2, startTime: 0, testId: 'chromium::d' }),
+        testRecord({ outcome: 'passed', workerIndex: 0, shardIndex: 2, startTime: 0, testId: 'chromium::c' }),
+        testRecord({ outcome: 'passed', workerIndex: 1, shardIndex: 1, startTime: 0, testId: 'chromium::b' }),
+        testRecord({ outcome: 'passed', workerIndex: 0, shardIndex: 1, startTime: 0, testId: 'chromium::a' }),
+      ],
+      1,
+    );
+
+    expect(lanes.map((lane) => `${lane.shardIndex}::${lane.workerIndex}`)).toEqual([
+      '1::0',
+      '1::1',
+      '2::0',
+      '2::1',
+    ]);
+  });
+
+  it('draws no lane for a slot no test ever ran in', () => {
+    // The phantom-lane guard: every lane must hold at least one test.
+    const lanes = buildTimeline(
+      [
+        testRecord({ outcome: 'passed', workerIndex: 0, startTime: 0 }),
+        testRecord({ outcome: 'skipped', workerIndex: -1, startTime: 0, testId: 'chromium::never-ran' }),
+      ],
+      1,
+    );
+
+    expect(lanes).toHaveLength(1);
+    expect(lanes.every((lane) => lane.segments.some((segment) => segment.kind === 'test'))).toBe(true);
   });
 
   it('always emits a hatched setup/teardown segment, even when it is zero-length', () => {
@@ -513,8 +693,8 @@ describe('buildReport', () => {
       workers: 2,
       projects: ['chromium'],
     },
-    thresholds: { maxBlockerFailures: 0, minPassRate: 90 },
-    knownIssues: {},
+    thresholds: { maxBlockerClusters: 0, minPassRate: 90 },
+    knownIssues: [],
     customCategories: NO_CATEGORIES,
     options: defaultOptions(),
     shards: [
@@ -647,6 +827,18 @@ describe('buildReport', () => {
     expect(report.context.merged).toBe(true);
   });
 
+  it('publishes a 95th-percentile duration that some test actually took', () => {
+    const report = buildReport({
+      ...base,
+      tests: [100, 200, 300, 400, 1_000].map((totalDurationMs, index) =>
+        testRecord({ outcome: 'passed', totalDurationMs, testId: `chromium::t${index}` }),
+      ),
+    });
+
+    // Nearest-rank: ceil(0.95 × 5) - 1 === 4, so the answer is a real duration.
+    expect(report.stats.p95DurationMs).toBe(1_000);
+  });
+
   it('reports an empty run as 100% with a SHIP IT verdict', () => {
     const report = buildReport({ ...base, tests: [] });
 
@@ -721,7 +913,7 @@ function defaultOptions(): SummaryReport['options'] {
     includeRerunCommand: true,
     includeChart: true,
     collapsibleDetails: false,
-    qualityGate: { maxBlockerFailures: 0, minPassRate: 90 },
+    qualityGate: { maxBlockerClusters: 0, minPassRate: 90 },
     failureCategories: [],
   };
 }

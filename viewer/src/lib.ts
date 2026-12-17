@@ -1,7 +1,7 @@
-import { formatDuration, formatPassRate1, formatPassRateDelta } from './metrics';
+import { computePassRate, formatDuration, formatFailedCount, formatPassRate1, formatPassRateDelta } from './metrics';
 import type { HistoryOutcome, Severity, TestOutcome, TestRecord } from './data';
 
-export { formatDuration, formatPassRate1, formatPassRateDelta };
+export { computePassRate, formatDuration, formatFailedCount, formatPassRate1, formatPassRateDelta };
 
 /** Joins class names, dropping falsy entries. */
 export function cx(...values: (string | false | undefined | null)[]): string {

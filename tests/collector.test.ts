@@ -4,7 +4,8 @@ import * as path from 'path';
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
-import { buildTestRerunCommand, readSourceSnippet, relativePosix } from '../src/collector';
+import { readSourceSnippet, relativePosix, relativiseText } from '../src/collector';
+import { rerunCommandFor } from '../src/shared/paths';
 
 /**
  * Reads a snippet, failing the test if the file could not be found — a silent
@@ -41,6 +42,37 @@ describe('relativePosix', () => {
 
     expect(relativePosix(outside)).toBe(relativePosix(outside));
     expect(path.isAbsolute(relativePosix(outside))).toBe(true);
+  });
+});
+
+describe('relativiseText', () => {
+  it('rewrites the working directory out of a stack trace', () => {
+    // A stack is one opaque string that nobody decomposes, so it was the one
+    // place the producing machine's layout survived into the payload — and the
+    // report is emailed, archived and merged across runners.
+    const base = process.cwd();
+    const stack = `Error: boom\n    at f (${path.join(base, 'tests', 'a.spec.ts')}:12:5)`;
+
+    const scrubbed = relativiseText(stack);
+
+    expect(scrubbed).not.toContain(base);
+    expect(scrubbed).toContain('tests/a.spec.ts:12:5');
+    expect(path.isAbsolute(scrubbed)).toBe(false);
+  });
+
+  it('leaves text that names no path alone', () => {
+    expect(relativiseText('Expected: "authorised"\nReceived: "declined"')).toBe(
+      'Expected: "authorised"\nReceived: "declined"',
+    );
+  });
+
+  it('keeps a path outside the working directory absolute', () => {
+    // There is no relative form that still points at the file, so the absolute
+    // path is the only honest one — scrubbing it to a bare basename would name
+    // a file that may not be the one that failed.
+    const outside = path.join(path.parse(process.cwd()).root, 'elsewhere', 'a.spec.ts');
+
+    expect(relativiseText(`at f (${outside}:3:1)`)).toContain(outside);
   });
 });
 
@@ -129,27 +161,27 @@ describe('readSourceSnippet', () => {
   });
 });
 
-describe('buildTestRerunCommand', () => {
+describe('rerunCommandFor', () => {
   it('targets the file and line for the named project', () => {
-    expect(buildTestRerunCommand('tests/a.spec.ts', 10, 'chromium')).toBe(
+    expect(rerunCommandFor('tests/a.spec.ts', 10, 'chromium')).toBe(
       'npx playwright test tests/a.spec.ts:10 --project=chromium',
     );
   });
 
   it('quotes a path containing a space', () => {
-    expect(buildTestRerunCommand('tests/my suite.spec.ts', 10, 'chromium')).toBe(
+    expect(rerunCommandFor('tests/my suite.spec.ts', 10, 'chromium')).toBe(
       "npx playwright test 'tests/my suite.spec.ts:10' --project=chromium",
     );
   });
 
   it('normalises a Windows path before quoting', () => {
-    expect(buildTestRerunCommand('C:\\repo\\tests\\a.spec.ts', 7, 'chromium')).toBe(
+    expect(rerunCommandFor('C:\\repo\\tests\\a.spec.ts', 7, 'chromium')).toBe(
       'npx playwright test C:/repo/tests/a.spec.ts:7 --project=chromium',
     );
   });
 
   it('quotes a project name that would otherwise be split by the shell', () => {
-    expect(buildTestRerunCommand('tests/a.spec.ts', 10, 'my project')).toBe(
+    expect(rerunCommandFor('tests/a.spec.ts', 10, 'my project')).toBe(
       "npx playwright test tests/a.spec.ts:10 --project='my project'",
     );
   });

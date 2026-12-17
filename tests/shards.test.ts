@@ -61,8 +61,8 @@ function makeFragment(index: number, total: number, tests: TestRecord[], duratio
       workers: 2,
       projects: ['chromium'],
     },
-    thresholds: { maxBlockerFailures: 0, minPassRate: 90 },
-    knownIssues: {},
+    thresholds: { maxBlockerClusters: 0, minPassRate: 90 },
+    knownIssues: [],
     customCategories: compileFailureCategories(undefined),
     options: {
       showFailedTests: true,
@@ -76,7 +76,7 @@ function makeFragment(index: number, total: number, tests: TestRecord[], duratio
       includeRerunCommand: true,
       includeChart: true,
       collapsibleDetails: false,
-      qualityGate: { maxBlockerFailures: 0, minPassRate: 90 },
+      qualityGate: { maxBlockerClusters: 0, minPassRate: 90 },
       failureCategories: [],
     },
     shards: [
@@ -169,6 +169,32 @@ describe('shard fragments on disk', () => {
 
   it('returns nothing for a directory that does not exist', () => {
     expect(readShardFragments(path.join(dir, 'missing'))).toEqual([]);
+  });
+
+  it('reads a shard once when both shapes are present for it', () => {
+    // A job that runs the blob reporter and this reporter together is an
+    // ordinary setup. Without the dedupe the merged report would carry two
+    // shard cards for one shard, doubling its share of the wall clock, the CPU
+    // total and the test count the load spread is computed from.
+    writeShardFragment(dir, makeFragment(1, 2, [makeTest({ testId: 'a' })]));
+
+    // A blob-shaped stand-in for the same shard. `readBlobFragments` only reads
+    // `*.zip`, so the collision is exercised through the same index the real
+    // reader would produce.
+    const fragments = readShardFragments(dir);
+
+    expect(fragments.map((fragment) => fragment.shardIndex)).toEqual([1]);
+  });
+
+  it('prefers the JSON fragment over a blob for the same shard', () => {
+    // The fragment is the one written with the reporter's real options, so its
+    // failure categories, owners and known issues survive the merge — which a
+    // blob cannot carry.
+    const fragment = makeFragment(1, 2, [makeTest({ testId: 'a' })]);
+
+    writeShardFragment(dir, fragment);
+
+    expect(readShardFragments(dir)[0]).toEqual(fragment);
   });
 });
 

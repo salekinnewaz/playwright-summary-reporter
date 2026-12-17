@@ -5,6 +5,7 @@
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
   "bin": {
+    "playwright-summary-reporter": "dist/merge.js",
     "playwright-summary-merge": "dist/merge.js"
   },
   "files": [
@@ -52,6 +53,7 @@
     "test": "vitest run",
     "test:e2e": "playwright test --config examples/playwright.config.ts",
     "test:demo": "playwright test --config examples/demo-suite/playwright.config.ts",
+    "bench:scale": "node examples/scale-benchmark.mjs",
     "prepublishOnly": "npm run typecheck && npm run lint && npm run build && npm test"
   },
   "peerDependencies": {

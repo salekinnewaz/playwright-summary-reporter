@@ -3,9 +3,14 @@ import { expect, test } from '@playwright/test';
 /**
  * The search & discovery epic.
  *
- * This file carries the two behaviours that make the rest of the report
- * meaningful: a deterministic flaky test, and a test that prints a credential
- * to stdout so the redaction can be proven rather than asserted.
+ * This file carries the deterministic flaky test that makes the rest of the
+ * report meaningful.
+ *
+ * The credential and missing-artifact fixtures used to live here, on passing
+ * tests. They live in `checkout.spec.ts` now, on tests that fail: the report
+ * does not carry steps, console output, network or attachments for a test that
+ * passed or was skipped — that is what keeps a 10,000-test report openable —
+ * so a fixture on a passing test is a fixture no reader can ever see.
  */
 test.describe('Search', () => {
   test(
@@ -77,54 +82,6 @@ test.describe('Search', () => {
 
         expect(affordable).toEqual([45]);
       });
-    },
-  );
-
-  test(
-    'exposes a pre-signed search endpoint to the browser',
-    {
-      tag: ['@epic:Search', '@feature:Keyword search', '@story:Pre-signed requests', '@severity:normal', '@owner:platform-team'],
-    },
-    async ({ page }, testInfo) => {
-      await page.setContent('<p id="state">ready</p>');
-
-      // These are fake credentials with the shape of real ones. The reporter
-      // must mask them everywhere — stdout, the AI Fix Prompt, the exported
-      // HTML — while keeping the readable prefix so a reviewer can tell which
-      // key leaked.
-      console.log('charging with key sk_test_51FAKE999SECRET1234567890');
-      console.log('authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjMifQ.sig');
-      console.log('GET /search?q=shoes&access_token=abcdef1234567890');
-
-      await testInfo.attach('network', {
-        contentType: 'application/json',
-        body: Buffer.from(
-          JSON.stringify([
-            {
-              method: 'GET',
-              url: 'https://api.example.com/v1/search?q=shoes&access_token=abcdef1234567890',
-              status: 200,
-              durationMs: 42,
-            },
-            {
-              method: 'POST',
-              url: 'https://api.example.com/v1/charges?api_key=sk_test_51FAKE999SECRET1234567890',
-              status: 201,
-              durationMs: 118,
-            },
-            {
-              method: 'GET',
-              url: 'https://api.example.com/v1/orders/8812',
-              status: 404,
-              durationMs: 19,
-              failure: 'net::ERR_ABORTED',
-            },
-          ]),
-          'utf8',
-        ),
-      });
-
-      await expect(page.locator('#state')).toHaveText('ready');
     },
   );
 

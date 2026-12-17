@@ -1,7 +1,10 @@
 import type {
   FailureCategory,
   FailureCategoryMeta,
+  KnownIssueEntry,
+  KnownIssuesInput,
   ResolvedOptions,
+  SerializedKnownIssue,
   SummaryReporterOptions,
   TestOutcome,
 } from './types';
@@ -23,6 +26,14 @@ export function stripAnsi(input: string): string {
   // eslint-disable-next-line no-control-regex
   return input.replace(/\u001b\[[0-9;]*[A-Za-z]/g, '').replace(ANSI_PATTERN, '');
 }
+
+/**
+ * How many characters of a run-level error (`onError`) are retained.
+ *
+ * Shared so the blob importer truncates a run-level error exactly the way the
+ * live reporter does.
+ */
+export const MAX_GLOBAL_ERROR_LENGTH = 4_000;
 
 /**
  * Escapes characters that would break a GitHub-Flavored Markdown table cell.
@@ -317,9 +328,9 @@ export const DEFAULT_OPTIONS: ResolvedOptions = {
   openHtmlReport: 'never',
   maxInlineAttachmentBytes: 2 * 1024 * 1024,
   maxTotalInlineBytes: 15 * 1024 * 1024,
-  qualityGate: { maxBlockerFailures: 0, minPassRate: 90, failBuildOnBreach: false },
+  qualityGate: { maxBlockerClusters: 0, minPassRate: 90, failBuildOnBreach: false },
   failureCategories: [],
-  knownIssues: {},
+  knownIssues: [],
   owners: {},
   historyLimit: 20,
   historyDir: '',
@@ -371,12 +382,112 @@ function assertNonEmptyString(name: string, value: unknown): void {
 }
 
 /**
+ * Validates the `knownIssues` option in either accepted shape.
+ *
+ * Both the record form (keyed by fingerprint) and the list form are checked
+ * here, so a typo surfaces at construction rather than as a cluster that
+ * silently never mutes.
+ */
+function validateKnownIssues(knownIssues: KnownIssuesInput | undefined): void {
+  if (knownIssues === undefined) {
+    return;
+  }
+
+  // In the record form the key *is* the fingerprint, so only the list form
+  // needs an explicit `fingerprint` or `pattern` on the entry itself.
+  const isRecord = !Array.isArray(knownIssues);
+  const entries: [string, KnownIssueEntry | undefined][] = isRecord
+    ? Object.entries(knownIssues)
+    : knownIssues.map((entry, index) => [`knownIssues[${index}]`, entry]);
+
+  for (const [name, entry] of entries) {
+    if (!entry || typeof entry !== 'object') {
+      optionError(name, 'an object', entry);
+      continue;
+    }
+
+    const hasFingerprint = typeof entry.fingerprint === 'string' && entry.fingerprint.length > 0;
+    const hasPattern = typeof entry.pattern === 'string' || entry.pattern instanceof RegExp;
+
+    if (!isRecord && !hasFingerprint && !hasPattern) {
+      optionError(name, 'either a `fingerprint` or a `pattern`', entry);
+    }
+
+    if (entry.pattern !== undefined && !hasPattern) {
+      optionError(`${name}.pattern`, 'a RegExp or a pattern string', entry.pattern);
+    }
+  }
+}
+
+/**
+ * Normalises `knownIssues` to the list form, compiling every `pattern`.
+ *
+ * The record form's key is folded into `fingerprint`, which is what makes the
+ * two shapes interchangeable downstream: `buildClusters` only ever sees a list.
+ */
+export function normalizeKnownIssues(knownIssues: KnownIssuesInput | undefined): KnownIssueEntry[] {
+  if (!knownIssues) {
+    return [];
+  }
+
+  const entries: KnownIssueEntry[] = Array.isArray(knownIssues)
+    ? knownIssues
+    : Object.entries(knownIssues).map(([fingerprint, entry]) => ({ ...entry, fingerprint }));
+
+  return entries
+    .filter((entry): entry is KnownIssueEntry => Boolean(entry) && typeof entry === 'object')
+    .map((entry) => ({
+      ...entry,
+      ...(typeof entry.pattern === 'string' ? { pattern: new RegExp(entry.pattern, 'i') } : {}),
+    }));
+}
+
+/**
+ * Rebuilds known issues from a payload that has been through `JSON.stringify`.
+ *
+ * A compiled `RegExp` serialises to `{}`, so a shard fragment carries the
+ * pattern's `source` and `flags` instead. Recompiling them here means a merged
+ * report applies exactly the same matching rules the live reporter did, rather
+ * than silently dropping every pattern-based entry.
+ */
+export function reviveKnownIssues(serialized: SerializedKnownIssue[] | undefined): KnownIssueEntry[] {
+  if (!Array.isArray(serialized)) {
+    return [];
+  }
+
+  return serialized
+    .filter((entry): entry is SerializedKnownIssue => Boolean(entry) && typeof entry === 'object')
+    .map((entry) => {
+      const { pattern, ...rest } = entry;
+
+      return {
+        ...rest,
+        ...(pattern && typeof pattern.source === 'string'
+          ? { pattern: new RegExp(pattern.source, pattern.flags) }
+          : {}),
+      };
+    });
+}
+
+/** Serialises known issues into a `JSON.stringify`-safe shape. */
+export function serializeKnownIssues(entries: KnownIssueEntry[]): SerializedKnownIssue[] {
+  return entries.map((entry) => {
+    const { pattern, ...rest } = entry;
+
+    return {
+      ...rest,
+      ...(pattern instanceof RegExp ? { pattern: { source: pattern.source, flags: pattern.flags } } : {}),
+    };
+  });
+}
+
+/**
  * Validates the caller-supplied options.
  *
  * A misconfigured reporter must fail loudly at construction time, naming the
- * option and what was expected. The alternative — silently falling back to a
- * default — produces a report that looks plausible and is wrong, which is far
- * more expensive to debug than a constructor throw.
+ * option and what was expected. Quietly falling back to a default produces a
+ * report that looks plausible and is wrong, which is far more expensive to
+ * debug than a constructor throw.
  */
 export function validateOptions(options: SummaryReporterOptions): void {
   if (options.outputFile !== undefined) {
@@ -431,6 +542,10 @@ export function validateOptions(options: SummaryReporterOptions): void {
   const gate = options.qualityGate;
 
   if (gate) {
+    if (gate.maxBlockerClusters !== undefined) {
+      assertCount('qualityGate.maxBlockerClusters', gate.maxBlockerClusters);
+    }
+
     if (gate.maxBlockerFailures !== undefined) {
       assertCount('qualityGate.maxBlockerFailures', gate.maxBlockerFailures);
     }
@@ -443,12 +558,24 @@ export function validateOptions(options: SummaryReporterOptions): void {
       assertCount('qualityGate.maxFailedTests', gate.maxFailedTests);
     }
 
+    if (gate.maxFailed !== undefined) {
+      assertCount('qualityGate.maxFailed', gate.maxFailed);
+    }
+
+    if (gate.maxDurationMs !== undefined) {
+      assertCount('qualityGate.maxDurationMs', gate.maxDurationMs);
+    }
+
     if (gate.minPassRate !== undefined) {
       assertNumberInRange('qualityGate.minPassRate', gate.minPassRate, 0, 100);
     }
 
     if (gate.maxFlakyRate !== undefined) {
       assertNumberInRange('qualityGate.maxFlakyRate', gate.maxFlakyRate, 0, 100);
+    }
+
+    if (gate.failOnBlockerSeverity !== undefined) {
+      assertNonEmptyString('qualityGate.failOnBlockerSeverity', gate.failOnBlockerSeverity);
     }
 
     if (gate.failBuildOnBreach !== undefined) {
@@ -465,6 +592,8 @@ export function validateOptions(options: SummaryReporterOptions): void {
       optionError(`failureCategories[${index}].match`, 'a RegExp or a pattern string', category?.match);
     }
   }
+
+  validateKnownIssues(options.knownIssues);
 
   const html = options.html;
 
@@ -499,6 +628,10 @@ export function resolveOptions(options?: SummaryReporterOptions): ResolvedOption
   validateOptions(options ?? {});
 
   const merged = { ...DEFAULT_OPTIONS, ...(options ?? {}) };
+  // Read off the *supplied* options rather than the merged object: the defaults
+  // carry the resolved `maxBlockerClusters`, which would otherwise shadow the
+  // pre-v3 alias a caller set and silently ignore their configuration.
+  const gate = options?.qualityGate;
 
   const html = options?.html;
   const theme = html?.theme ?? options?.theme ?? DEFAULT_OPTIONS.theme;
@@ -533,21 +666,28 @@ export function resolveOptions(options?: SummaryReporterOptions): ResolvedOption
     maxInlineAttachmentBytes: options?.maxInlineAttachmentBytes ?? DEFAULT_OPTIONS.maxInlineAttachmentBytes,
     maxTotalInlineBytes: merged.maxTotalInlineBytes ?? DEFAULT_OPTIONS.maxTotalInlineBytes,
     qualityGate: {
-      maxBlockerFailures: merged.qualityGate?.maxBlockerFailures ?? DEFAULT_OPTIONS.qualityGate.maxBlockerFailures,
-      minPassRate: merged.qualityGate?.minPassRate ?? DEFAULT_OPTIONS.qualityGate.minPassRate,
-      ...(typeof merged.qualityGate?.maxFlakyTests === 'number'
-        ? { maxFlakyTests: merged.qualityGate.maxFlakyTests }
+      // The new cluster-counted name wins over the pre-v3 spelling, so a
+      // configuration that sets both gets the one the docs describe.
+      maxBlockerClusters:
+        gate?.maxBlockerClusters
+        ?? gate?.maxBlockerFailures
+        ?? DEFAULT_OPTIONS.qualityGate.maxBlockerClusters,
+      minPassRate: gate?.minPassRate ?? DEFAULT_OPTIONS.qualityGate.minPassRate,
+      ...(typeof gate?.maxFlakyTests === 'number' ? { maxFlakyTests: gate.maxFlakyTests } : {}),
+      ...(typeof gate?.maxFlakyRate === 'number' ? { maxFlakyRate: gate.maxFlakyRate } : {}),
+      ...(typeof gate?.maxFailedTests === 'number'
+        ? { maxFailedTests: gate.maxFailedTests }
+        : typeof gate?.maxFailed === 'number'
+          ? { maxFailed: gate.maxFailed }
+          : {}),
+      ...(typeof gate?.maxDurationMs === 'number' ? { maxDurationMs: gate.maxDurationMs } : {}),
+      ...(typeof gate?.failOnBlockerSeverity === 'string'
+        ? { failOnBlockerSeverity: gate.failOnBlockerSeverity }
         : {}),
-      ...(typeof merged.qualityGate?.maxFlakyRate === 'number'
-        ? { maxFlakyRate: merged.qualityGate.maxFlakyRate }
-        : {}),
-      ...(typeof merged.qualityGate?.maxFailedTests === 'number'
-        ? { maxFailedTests: merged.qualityGate.maxFailedTests }
-        : {}),
-      failBuildOnBreach: merged.qualityGate?.failBuildOnBreach ?? DEFAULT_OPTIONS.qualityGate.failBuildOnBreach,
+      failBuildOnBreach: gate?.failBuildOnBreach ?? DEFAULT_OPTIONS.qualityGate.failBuildOnBreach,
     },
     failureCategories: merged.failureCategories ?? DEFAULT_OPTIONS.failureCategories,
-    knownIssues: merged.knownIssues ?? DEFAULT_OPTIONS.knownIssues,
+    knownIssues: normalizeKnownIssues(options?.knownIssues),
     owners: merged.owners ?? DEFAULT_OPTIONS.owners,
     historyLimit: merged.historyLimit ?? DEFAULT_OPTIONS.historyLimit,
     historyDir: options?.historyDir ?? DEFAULT_OPTIONS.historyDir,

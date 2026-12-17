@@ -1,4 +1,12 @@
-import { computePassRate, formatPassRate1, formatPassRateDelta } from './metrics';
+import {
+  computeLoadSpread,
+  computePassRate,
+  computeShardSpeedup,
+  formatFailedCount,
+  formatPassRate1,
+  formatPassRateDelta,
+  formatPixelMismatch,
+} from './metrics';
 import type { FailureCluster, SummaryReport, TestRecord } from './data';
 import { escapeMarkdownCell } from './lib';
 
@@ -165,7 +173,7 @@ export function renderMarkdown(
       [
         ['Pass Rate', `**${formatPassRate1(stats.passRate)}**`],
         ['Passed', `**${stats.passed}**`],
-        ['Failed', `**${stats.failed}**`],
+        ['Failed', `**${formatFailedCount(stats.failed, stats.timedOut)}**`],
         ['Flaky', `**${stats.flaky}**`],
         ['Skipped', `**${stats.skipped}**`],
         ['Total', `**${stats.total}**`],
@@ -229,7 +237,7 @@ export function renderMarkdown(
     sections.push('');
     sections.push(
       table(
-        ['Fingerprint', 'Category', 'Severity', 'Owner', 'Tests', 'State', 'Signature'],
+        ['Fingerprint', 'Category', 'Severity', 'Owner', 'Tests', 'State', 'Pixels', 'Signature'],
         clusters.map((cluster) => [
           `\`${cluster.fingerprint}\``,
           escapeMarkdownCell(cluster.category),
@@ -237,6 +245,13 @@ export function renderMarkdown(
           escapeMarkdownCell(cluster.owner),
           String(cluster.count),
           cluster.knownIssue?.muted ? 'Muted' : cluster.isNew ? 'New' : 'Known',
+          // The same string the drawer, the attachments tab and the cluster card
+          // render, so a reviewer comparing this export to the HTML is reading
+          // one measurement. An em dash rather than an empty cell, because "no
+          // pixel count" and "zero differing pixels" are different claims.
+          cluster.pixelMismatch
+            ? `${formatPixelMismatch(cluster.pixelMismatch)}${cluster.pixelMismatchVaries ? ' (varies)' : ''}`
+            : '—',
           escapeMarkdownCell(cluster.signature.slice(0, 120)),
         ]),
       ),
@@ -355,6 +370,26 @@ export function renderMarkdown(
       ),
     );
     sections.push('');
+
+    // The same three numbers the HTML Shard cards render, from the same three
+    // functions. A reviewer who pastes this Markdown into a ticket is reading
+    // one measurement, not a second one computed by a second rule.
+    const maxShardMs = report.shards.reduce((highest, shard) => Math.max(highest, shard.durationMs), 0);
+    const speedup = computeShardSpeedup(report.stats.totalCpuMs, report.stats.wallTimeMs, maxShardMs);
+    const loadSpread = computeLoadSpread(report.shards.map((shard) => shard.totalTests));
+
+    sections.push(
+      table(
+        ['Measure', 'Value'],
+        [
+          ['Wall time (longest shard)', `${speedup.safeWallMs}ms`],
+          ['Total CPU (every shard)', `${speedup.totalCpuMs}ms`],
+          ['Parallel speedup', speedup.speedup],
+          ['Load spread', `${loadSpread.toFixed(1)}%`],
+        ],
+      ),
+    );
+    sections.push('');
   }
 
   sections.push('### History Diff');
@@ -363,18 +398,20 @@ export function renderMarkdown(
   if (!diff.available) {
     sections.push('_No previous run to diff against._');
   } else {
+    // Same self-explaining labels as the HTML strip, so the two documents can be
+    // read side by side without one of them hiding what a number measures.
     sections.push(
       table(
         ['Signal', 'Count'],
         [
-          ['New failures', String(diff.newFailures.length)],
-          ['Newly fixed', String(diff.newlyFixed.length)],
-          ['Still failing', String(diff.stillFailing.length)],
-          ['Slower', String(diff.slower.length)],
+          [`New failures vs #${diff.previousRunNumber ?? '—'}`, String(diff.newFailures.length)],
+          [`Newly fixed vs #${diff.previousRunNumber ?? '—'}`, String(diff.newlyFixed.length)],
+          ['Still failing in both runs', String(diff.stillFailing.length)],
+          ['Slower than 5-run median', String(diff.slower.length)],
           ...(diff.flakier
             ? [
                 [
-                  `Flakier +${diff.flakier.delta} vs #${diff.flakier.previousRunNumber}`,
+                  `More flaky than #${diff.flakier.previousRunNumber} (+${diff.flakier.delta}, ${diff.flakier.previous} → ${diff.flakier.current})`,
                   String(diff.flakier.current),
                 ],
               ]
@@ -431,7 +468,7 @@ export function renderPrComment(report: SummaryReport, clusters: FailureCluster[
   }
 
   lines.push(`| Passed | **${stats.passed}** |`);
-  lines.push(`| Failed | **${stats.failed}** |`);
+  lines.push(`| Failed | **${formatFailedCount(stats.failed, stats.timedOut)}** |`);
   lines.push(`| Flaky | **${stats.flaky}** |`);
   lines.push(`| Skipped | **${stats.skipped}** |`);
 
@@ -562,10 +599,24 @@ export function renderPlaywrightConfig(report: SummaryReport, options: RenderOpt
     `        includeSeveritySummary: ${options.includeSeveritySummary},`,
     `        includeShardSummary: ${options.includeShardSummary},`,
     '        qualityGate: {',
-    `          maxBlockerFailures: ${gate.maxBlockerFailures},`,
+    `          maxBlockerClusters: ${gate.maxBlockerClusters},`,
     `          minPassRate: ${gate.minPassRate},`,
     ...(typeof gate.maxFlakyTests === 'number'
       ? [`          maxFlakyTests: ${gate.maxFlakyTests},`]
+      : []),
+    ...(typeof gate.maxFlakyRate === 'number'
+      ? [`          maxFlakyRate: ${gate.maxFlakyRate},`]
+      : []),
+    ...(typeof gate.maxFailedTests === 'number'
+      ? [`          maxFailedTests: ${gate.maxFailedTests},`]
+      : typeof gate.maxFailed === 'number'
+        ? [`          maxFailed: ${gate.maxFailed},`]
+        : []),
+    ...(typeof gate.maxDurationMs === 'number'
+      ? [`          maxDurationMs: ${gate.maxDurationMs},`]
+      : []),
+    ...(gate.failOnBlockerSeverity
+      ? [`          failOnBlockerSeverity: '${gate.failOnBlockerSeverity}',`]
       : []),
     `          failBuildOnBreach: ${gate.failBuildOnBreach === true},`,
     '        },',
@@ -584,9 +635,17 @@ export function renderQualityGateConfig(report: SummaryReport): string {
   return `${JSON.stringify(
     {
       qualityGate: {
-        maxBlockerFailures: gate.maxBlockerFailures,
+        maxBlockerClusters: gate.maxBlockerClusters,
         minPassRate: gate.minPassRate,
         ...(typeof gate.maxFlakyTests === 'number' ? { maxFlakyTests: gate.maxFlakyTests } : {}),
+        ...(typeof gate.maxFlakyRate === 'number' ? { maxFlakyRate: gate.maxFlakyRate } : {}),
+        ...(typeof gate.maxFailedTests === 'number'
+          ? { maxFailedTests: gate.maxFailedTests }
+          : typeof gate.maxFailed === 'number'
+            ? { maxFailed: gate.maxFailed }
+            : {}),
+        ...(typeof gate.maxDurationMs === 'number' ? { maxDurationMs: gate.maxDurationMs } : {}),
+        ...(gate.failOnBlockerSeverity ? { failOnBlockerSeverity: gate.failOnBlockerSeverity } : {}),
         failBuildOnBreach: gate.failBuildOnBreach === true,
       },
       evaluated: report.qualityGate.checks,
@@ -633,7 +692,7 @@ export function renderExecutiveBrief(report: SummaryReport, clusters: FailureClu
     );
   }
 
-  lines.push(`| Failed | **${stats.failed}** |`);
+  lines.push(`| Failed | **${formatFailedCount(stats.failed, stats.timedOut)}** |`);
   lines.push(`| Flaky | **${stats.flaky}** |`);
   lines.push('');
 
@@ -654,7 +713,7 @@ export function renderExecutiveBrief(report: SummaryReport, clusters: FailureClu
 
   for (const epic of epics) {
     const health = formatPassRate1(
-      computePassRate(epic.passed, epic.failed, epic.flaky),
+      computePassRate(epic.passed, epic.failed, epic.flaky, epic.skipped),
     );
 
     lines.push(

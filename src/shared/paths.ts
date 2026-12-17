@@ -46,3 +46,15 @@ export function quoteShellArg(value: string): string {
 export function testTarget(file: string, line: number): string {
   return quoteShellArg(`${toPosix(file)}:${line}`);
 }
+
+/**
+ * The copy-ready rerun command for one test.
+ *
+ * It lives here rather than in the collector because the payload compactor
+ * drops the precomputed `rerunCommand` from the wire format and the viewer
+ * rebuilds it — from the same three inputs, through the same function, so the
+ * rebuilt command is byte-identical to the one the reporter would have written.
+ */
+export function rerunCommandFor(file: string, line: number, project: string): string {
+  return `npx playwright test ${testTarget(file, line)} --project=${quoteShellArg(project)}`;
+}

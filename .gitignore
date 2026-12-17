@@ -9,11 +9,20 @@ npm-debug.log*
 
 # generated reporter output
 playwright-summary.md
+playwright-summary.v3.md
+playwright-summary.html
+.playwright-history.json
 test-summary.md
 test-results/
 playwright-report/
+blob-report/
 examples/test-summary.md
+examples/test-summary.v3.md
 examples/demo-suite/.artifacts/
+examples/.scale/
+
+# local-only live install checks (never published, never committed)
+.live-install/
 
 # npm pack artifacts
 *.tgz

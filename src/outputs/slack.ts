@@ -1,4 +1,4 @@
-import { formatDuration, formatPassRate1, formatPassRateDelta } from '../shared/metrics';
+import { formatDuration, formatFailedCount, formatPassRate1, formatPassRateDelta } from '../shared/metrics';
 import type { SummaryReport } from '../types';
 
 /** A Slack Block Kit block. */
@@ -45,7 +45,7 @@ export function buildSlackPayload(report: SummaryReport): SlackPayload {
       type: 'section',
       fields: [
         { type: 'mrkdwn', text: `*Passed*\n${stats.passed}` },
-        { type: 'mrkdwn', text: `*Failed*\n${stats.failed}` },
+        { type: 'mrkdwn', text: `*Failed*\n${formatFailedCount(stats.failed, stats.timedOut)}` },
         { type: 'mrkdwn', text: `*Flaky*\n${stats.flaky}` },
         { type: 'mrkdwn', text: `*Skipped*\n${stats.skipped}` },
       ],

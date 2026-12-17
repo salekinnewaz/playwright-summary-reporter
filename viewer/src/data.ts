@@ -8,18 +8,30 @@
  * disagree with the payload it was computed from.
  */
 
-import type { QualityGateThresholdsData } from '../../src/types';
+import type { QualityGateThresholdsData, SummaryReport, WireReport } from '../../src/types';
+import { expandReport } from '../../src/shared/compact';
 
 export type * from '../../src/types';
 
 /** The gate thresholds, under the name the viewer components use. */
 export type QualityGateThresholds = QualityGateThresholdsData;
 
-/** Reads the injected payload, or `undefined` when the page is unpopulated. */
-export function readReport(): import('../../src/types').SummaryReport | undefined {
-  const raw = (
-    window as unknown as { __PLAYWRIGHT_SUMMARY_DATA__?: import('../../src/types').SummaryReport }
-  ).__PLAYWRIGHT_SUMMARY_DATA__;
+/**
+ * Reads the injected payload, or `undefined` when the page is unpopulated.
+ *
+ * The boot script has already inflated a compressed payload into the global
+ * before this runs, so by the time React mounts the value is a plain object
+ * either way. What is left is the shape decision: a compacted payload is
+ * expanded back into a full report here, once, so that no component — and no
+ * export — ever has to know a transport format existed.
+ */
+export function readReport(): SummaryReport | undefined {
+  const raw = (window as unknown as { __PLAYWRIGHT_SUMMARY_DATA__?: SummaryReport | WireReport })
+    .__PLAYWRIGHT_SUMMARY_DATA__;
 
-  return raw && typeof raw === 'object' && raw.version === 3 ? raw : undefined;
+  if (!raw || typeof raw !== 'object' || raw.version !== 3) {
+    return undefined;
+  }
+
+  return expandReport(raw);
 }

@@ -21,10 +21,11 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import PlaywrightSummaryReporter from '../src/index';
 import { mergeFragments, type MergeOptions } from '../src/merge';
 import { readShardFragments } from '../src/shards';
-import { DATA_GLOBAL, DATA_PLACEHOLDER, renderHtml } from '../src/html';
+import { DATA_GLOBAL, DATA_PLACEHOLDER, readEmbeddedPayload, renderHtml } from '../src/html';
+import { expandReport } from '../src/shared/compact';
 import { readHistory } from '../src/history';
 import { serializeForScript } from '../src/shared/payload';
-import { resolveOptions } from '../src/utils';
+import { resolveOptions, formatDuration } from '../src/utils';
 import type { SummaryReport, SummaryReporterOptions } from '../src/types';
 import { buildRun, drive, type TestSpec } from './fixtures/playwright';
 
@@ -301,8 +302,14 @@ describe('interrupted runs', () => {
     expect(report.globalErrors[0]).toContain('Worker process exited unexpectedly');
     expect(report.verdict.verdict).toBe('HOLD RELEASE');
     expect(report.qualityGate.passed).toBe(false);
-    // A run that did not complete can never be graded Ready.
-    expect(report.readiness.grade).toBe('Hold');
+    // A run-level error is a verdict and gate concern, not an arithmetic one:
+    // the readiness formula is a function of clusters, pass rate and flakiness
+    // only, so it stays at a perfect 100 and the grade stays `Ready`. The
+    // release is still held — by the verdict and by the gate's global-error
+    // row, both of which are unconditional.
+    expect(report.readiness.score).toBe(100);
+    expect(report.readiness.grade).toBe('Ready');
+    expect(report.qualityGate.checks.find((check) => check.id === 'globalError')?.passed).toBe(false);
   });
 
   it('redacts a credential that appears in a run-level error', async () => {
@@ -468,6 +475,355 @@ describe('attachments', () => {
     expect(attachment?.path).toBe('trace.zip');
     expect(path.isAbsolute(attachment?.path ?? '')).toBe(false);
   });
+
+  it('marks an attachment whose file is gone as absent, not omitted', async () => {
+    const artifact = path.join(dir, 'vanished.png');
+
+    // Never written. The reporter reads attachments during `onTestEnd`, so the
+    // state that matters is "not on disk at collection time" — a Playwright
+    // result can legitimately point at a path that a parallel worker, a
+    // `--output` cleanup or a container teardown already removed.
+    const report = await run([
+      passing({
+        title: 'attaches a screenshot that disappeared',
+        attempts: [
+          {
+            status: 'passed',
+            duration: 10,
+            attachments: [{ name: 'vanished.png', contentType: 'image/png', path: artifact }],
+          },
+        ],
+      }),
+    ]);
+
+    const attachment = report.tests[0]?.attachments[0];
+
+    // `omitted` means "over the budget, deliberately not inlined"; `absent`
+    // means "the file is gone". The viewer draws a placeholder for the second
+    // and a size note for the first, so collapsing them would hide which one
+    // happened.
+    expect(attachment?.kind).toBe('absent');
+    expect(attachment?.preview).toBeUndefined();
+    expect(attachment?.note).toContain('no longer on disk');
+  });
+
+  it('does not link an attachment that lives outside the report directory', async () => {
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'psr-outside-'));
+
+    try {
+      const artifact = path.join(outside, 'trace.zip');
+
+      fs.writeFileSync(artifact, Buffer.from('PK', 'utf8'));
+
+      const report = await run([
+        passing({
+          title: 'attaches an out-of-tree trace',
+          attempts: [
+            {
+              status: 'passed',
+              duration: 10,
+              attachments: [{ name: 'trace.zip', contentType: 'application/zip', path: artifact }],
+            },
+          ],
+        }),
+      ]);
+
+      // The collector has no relative form for a file outside the report's own
+      // directory, so it records the absolute path. That is correct data and an
+      // unusable `href` — the viewer renders it as text rather than a link that
+      // would resolve against the report directory and 404.
+      expect(path.isAbsolute(report.tests[0]?.attachments[0]?.path ?? '')).toBe(true);
+    } finally {
+      fs.rmSync(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('inlines a video within budget, so the player has a source to play', async () => {
+    // Video used to be refused outright, which made `maxEmbedBytes` mean "a cap
+    // on screenshots" and left a small video unplayable in a report with budget
+    // to spare. The budget is what governs inlining, not the media type.
+    const report = await run([
+      passing({
+        title: 'attaches a recording',
+        attempts: [
+          {
+            status: 'passed',
+            duration: 10,
+            attachments: [{ name: 'video.webm', contentType: 'video/webm', body: Buffer.from('WEBM-BYTES') }],
+          },
+        ],
+      }),
+    ]);
+
+    const attachment = report.tests[0]?.attachments[0];
+
+    expect(attachment?.kind).toBe('video');
+    expect(attachment?.preview).toMatch(/^data:video\/webm;base64,/);
+  });
+
+  it('inlines a trace within budget, so the download link points at real bytes', async () => {
+    const report = await run([
+      passing({
+        title: 'attaches a trace body',
+        attempts: [
+          {
+            status: 'passed',
+            duration: 10,
+            attachments: [{ name: 'trace.zip', contentType: 'application/zip', body: Buffer.from('PK') }],
+          },
+        ],
+      }),
+    ]);
+
+    const attachment = report.tests[0]?.attachments[0];
+
+    expect(attachment?.kind).toBe('trace');
+    expect(attachment?.preview).toMatch(/^data:application\/zip;base64,/);
+  });
+
+  it('links rather than inlines a video over budget, and says which', async () => {
+    const report = await run(
+      [
+        passing({
+          title: 'attaches a huge recording',
+          attempts: [
+            {
+              status: 'passed',
+              duration: 10,
+              attachments: [{ name: 'video.webm', contentType: 'video/webm', body: Buffer.from('WEBM-BYTES') }],
+            },
+          ],
+        }),
+      ],
+      { reporter: { html: { maxEmbedBytes: 4 } } },
+    );
+
+    const attachment = report.tests[0]?.attachments[0];
+
+    // `video` rather than `omitted`: the viewer still renders a video-shaped
+    // placeholder and a link, which is a different thing from a generic binary.
+    expect(attachment?.kind).toBe('video');
+    expect(attachment?.preview).toBeUndefined();
+    expect(attachment?.note).toContain('budget');
+  });
+
+  it('stamps the attempt index on every attachment', async () => {
+    // `buildRecord` flattens every attempt's attachments into one list, so the
+    // position of a video in that list no longer identifies the attempt that
+    // recorded it. Without the stamp the player would show another attempt's
+    // steps as this video's chapters.
+    const report = await run([
+      passing({
+        title: 'retries with a recording on each attempt',
+        outcome: 'flaky',
+        attempts: [
+          {
+            status: 'failed',
+            duration: 10,
+            error: { message: 'boom' },
+            attachments: [{ name: 'first.webm', contentType: 'video/webm', body: Buffer.from('A') }],
+          },
+          {
+            status: 'passed',
+            duration: 10,
+            attachments: [{ name: 'second.webm', contentType: 'video/webm', body: Buffer.from('B') }],
+          },
+        ],
+      }),
+    ]);
+
+    const attachments = report.tests[0]?.attachments ?? [];
+
+    expect(attachments).toHaveLength(2);
+    expect(attachments[0]?.attemptIndex).toBe(0);
+    expect(attachments[1]?.attemptIndex).toBe(1);
+  });
+
+  it('survives the wire format with the attempt index intact', async () => {
+    // The index is the only thing that links a flattened attachment back to its
+    // attempt, so it has to survive interning and expansion, not just collection.
+    const report = await run([
+      passing({
+        title: 'retries with a recording on each attempt',
+        outcome: 'flaky',
+        attempts: [
+          {
+            status: 'failed',
+            duration: 10,
+            error: { message: 'boom' },
+            attachments: [{ name: 'first.webm', contentType: 'video/webm', body: Buffer.from('A') }],
+          },
+          {
+            status: 'passed',
+            duration: 10,
+            attachments: [{ name: 'second.webm', contentType: 'video/webm', body: Buffer.from('B') }],
+          },
+        ],
+      }),
+    ]);
+
+    const expanded = expandReport(readEmbeddedPayload(renderedHtml(report))!);
+
+    expect(expanded.tests[0]?.attachments.map((attachment) => attachment.attemptIndex)).toEqual([0, 1]);
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/* Visual diffs and the one pixel measurement                                  */
+/* -------------------------------------------------------------------------- */
+
+describe('visual diffs', () => {
+  /** A one-pixel PNG — the smallest valid image the viewer can render. */
+  const PNG = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==',
+    'base64',
+  );
+
+  /** A realistic `toHaveScreenshot` failure, carrying Playwright's own sentence. */
+  const SCREENSHOT_FAILURE = [
+    'Error: expect(page).toHaveScreenshot(expected) failed',
+    '',
+    '  1204 pixels (ratio 0.19 of all image pixels) are different.',
+    '',
+    '  Expected: expected.png',
+    '  Received: actual.png',
+  ].join('\n');
+
+  /** A visual failure carrying the expected/actual/diff triple. */
+  function visualFailure(overrides: Partial<TestSpec> = {}): TestSpec {
+    return {
+      title: 'matches the baseline',
+      project: 'chromium',
+      file: 'tests/visual.spec.ts',
+      line: 12,
+      outcome: 'unexpected',
+      attempts: [
+        {
+          status: 'failed',
+          duration: 200,
+          error: { message: SCREENSHOT_FAILURE },
+          attachments: [
+            { name: 'expected.png', contentType: 'image/png', body: PNG },
+            { name: 'actual.png', contentType: 'image/png', body: PNG },
+            { name: 'diff.png', contentType: 'image/png', body: PNG },
+          ],
+        },
+      ],
+      ...overrides,
+    };
+  }
+
+  it('parses the pixel mismatch off a real toHaveScreenshot failure', async () => {
+    const report = await run([visualFailure()]);
+
+    expect(report.tests[0]?.pixelMismatch).toEqual({ pixels: 1204, ratio: 0.19 });
+  });
+
+  it('keeps the pixel mismatch out of a failure that carries none', async () => {
+    // A visual failure whose error is only `expect(received).toBe(expected)` has
+    // no pixel count, and inventing one would be a number about a run that never
+    // produced it.
+    const report = await run([
+      passing({
+        title: 'fails without a pixel count',
+        outcome: 'unexpected',
+        attempts: [{ status: 'failed', duration: 10, error: { message: 'expect(received).toBe(expected)' } }],
+      }),
+    ]);
+
+    expect(report.tests[0]?.pixelMismatch).toBeUndefined();
+  });
+
+  it('parses the count even when the error is long enough to be truncated', async () => {
+    // The mismatch sentence sits in the middle of a `toHaveScreenshot` failure,
+    // so a `maxErrorLength` cap would cut the number a reviewer is looking for
+    // if it were parsed from the cleaned message instead of the raw one.
+    const report = await run([visualFailure()], { reporter: { maxErrorLength: 40 } });
+
+    // The cap appends a single ellipsis to a body cut at a word boundary, so the
+    // stored message is at most one character longer than the cap.
+    expect(report.tests[0]?.error?.length).toBeLessThanOrEqual(41);
+    expect(report.tests[0]?.error).not.toContain('pixels (ratio');
+    expect(report.tests[0]?.pixelMismatch).toEqual({ pixels: 1204, ratio: 0.19 });
+  });
+
+  it('carries the cluster measurement that sits beside its sample error', async () => {
+    const report = await run([visualFailure(), visualFailure({ title: 'matches the baseline too', line: 40 })]);
+
+    expect(report.clusters).toHaveLength(1);
+    expect(report.clusters[0]?.pixelMismatch).toEqual({ pixels: 1204, ratio: 0.19 });
+    // Absent rather than `false`: the flag only exists to say members disagree,
+    // so an agreeing cluster carries no field at all.
+    expect(report.clusters[0]?.pixelMismatchVaries).toBeUndefined();
+  });
+
+  it('flags a cluster whose members disagree rather than averaging them', async () => {
+    // Two different pixel counts under one fingerprint is two regressions
+    // wearing one fingerprint; a mean would print a count no test ever reported.
+    const report = await run([
+      visualFailure(),
+      visualFailure({
+        title: 'matches the baseline too',
+        line: 40,
+        attempts: [
+          {
+            status: 'failed',
+            duration: 200,
+            error: { message: SCREENSHOT_FAILURE.replace('1204 pixels (ratio 0.19', '7 pixels (ratio 0.01') },
+            attachments: [
+              { name: 'expected.png', contentType: 'image/png', body: PNG },
+              { name: 'actual.png', contentType: 'image/png', body: PNG },
+            ],
+          },
+        ],
+      }),
+    ]);
+
+    expect(report.clusters).toHaveLength(1);
+    expect(report.clusters[0]?.pixelMismatchVaries).toBe(true);
+    // Still a real measurement, taken from the member whose error the card shows.
+    expect(report.clusters[0]?.pixelMismatch).toBeDefined();
+  });
+
+  it('puts no pixel measurement on a cluster that is not a visual regression', async () => {
+    const report = await run([
+      passing({
+        title: 'times out',
+        outcome: 'unexpected',
+        attempts: [{ status: 'timedOut', duration: 5000, error: { message: 'Timeout 5000ms exceeded' } }],
+      }),
+    ]);
+
+    expect(report.clusters[0]?.pixelMismatch).toBeUndefined();
+    expect(report.clusters[0]?.pixelMismatchVaries).toBeUndefined();
+  });
+
+  it('renders the one pixel string into the Markdown cluster table', async () => {
+    // The Markdown and the HTML are built from the same `formatPixelMismatch`,
+    // so a reviewer comparing the two is reading one measurement.
+    await run([visualFailure()]);
+
+    const markdown = fs.readFileSync(path.join(dir, 'summary.v3.md'), 'utf8');
+
+    expect(markdown).toContain('1,204 pixels (ratio 0.19)');
+  });
+
+  it('survives the wire format with the measurement intact', async () => {
+    const report = await run([visualFailure()]);
+    const expanded = expandReport(readEmbeddedPayload(renderedHtml(report))!);
+
+    expect(expanded.tests[0]?.pixelMismatch).toEqual({ pixels: 1204, ratio: 0.19 });
+    expect(expanded.clusters[0]?.pixelMismatch).toEqual({ pixels: 1204, ratio: 0.19 });
+  });
+
+  it('drops the measurement from a passing test on the wire, and needs to', async () => {
+    // A passing test has no mismatch to carry; the field is detail reachable only
+    // from a drawer with nothing to triage.
+    const report = await run([passing()]);
+    const expanded = expandReport(readEmbeddedPayload(renderedHtml(report))!);
+
+    expect(expanded.tests[0]?.pixelMismatch).toBeUndefined();
+  });
 });
 
 /* -------------------------------------------------------------------------- */
@@ -592,7 +948,7 @@ describe('known issues and the quality gate', () => {
     // would hold the verdict for a reason that has nothing to do with muting.
     const report = await blockerRun({
       knownIssues: { [fingerprint]: { issueId: 'PAY-1234', muted: true } },
-      qualityGate: { maxBlockerFailures: 0, minPassRate: 0 },
+      qualityGate: { maxBlockerClusters: 0, minPassRate: 0 },
     });
 
     expect(report.clusters).toHaveLength(1);
@@ -618,7 +974,7 @@ describe('known issues and the quality gate', () => {
           attempts: [{ status: 'failed', duration: 10, error: { message: 'boom' } }],
         }),
       ],
-      { reporter: { qualityGate: { maxBlockerFailures: 5, minPassRate: 90 } } },
+      { reporter: { qualityGate: { maxBlockerClusters: 5, minPassRate: 90 } } },
     );
 
     expect(report.stats.passRate).toBe(50);
@@ -639,7 +995,7 @@ describe('known issues and the quality gate', () => {
           ],
         }),
       ],
-      { reporter: { qualityGate: { maxBlockerFailures: 0, minPassRate: 0, maxFlakyTests: 0 } } },
+      { reporter: { qualityGate: { maxBlockerClusters: 0, minPassRate: 0, maxFlakyTests: 0 } } },
     );
 
     expect(report.qualityGate.checks.find((check) => check.id === 'flaky')?.passed).toBe(false);
@@ -650,7 +1006,7 @@ describe('known issues and the quality gate', () => {
     const previous = process.exitCode;
 
     try {
-      await blockerRun({ qualityGate: { maxBlockerFailures: 0, minPassRate: 90, failBuildOnBreach: true } });
+      await blockerRun({ qualityGate: { maxBlockerClusters: 0, minPassRate: 90, failBuildOnBreach: true } });
 
       expect(process.exitCode).toBe(1);
     } finally {
@@ -808,8 +1164,16 @@ describe('secret redaction across surfaces', () => {
 
     const html = renderedHtml(report);
 
+    // The file on disk is a compressed transport, so scanning it for a raw
+    // secret proves nothing — base64 would hide one just as well as it hides
+    // the mask. Both assertions therefore read the payload back the way the
+    // viewer does, and the raw file is scanned separately for the literal.
     expect(html).not.toContain('51FAKE999');
-    expect(html).toContain('sk_test_');
+
+    const decoded = expandReport(readEmbeddedPayload(html)!);
+
+    expect(JSON.stringify(decoded)).not.toContain('51FAKE999');
+    expect(JSON.stringify(decoded)).toContain('sk_test_');
   });
 });
 
@@ -831,18 +1195,32 @@ describe('payload safety', () => {
     // tags, never one smuggled in through a test title.
     expect(html).not.toContain('<script>alert(1)</script>');
     expect(html).not.toContain('</script><script>');
+
+    // The shipped file is base64, which would satisfy the two assertions above
+    // without the escaping doing anything at all. The uncompressed wire format
+    // is what those assertions are really about, so it is asserted too.
+    const plain = renderHtml(TEMPLATE, report, { compress: false });
+
+    expect(plain).not.toContain('<script>alert(1)</script>');
+    expect(plain).not.toContain('</script><script>');
+    expect(expandReport(readEmbeddedPayload(html)!).tests[0]?.title).toBe('</script><script>alert(1)</script>');
   });
 
   it('keeps an HTML comment opener from commenting out the payload', async () => {
     const report = await run([passing({ title: '<!-- injected -->' })]);
 
     expect(renderedHtml(report)).not.toContain('<!-- injected -->');
+    expect(renderHtml(TEMPLATE, report, { compress: false })).not.toContain('<!-- injected -->');
   });
 
   it('renders a payload that parses as JSON on the way back out', async () => {
     const report = await run([passing({ title: 'a › b \u2028 c' })]);
 
     expect(report.tests[0]?.title).toBe('a › b \u2028 c');
+
+    // Round-tripped through the same path the viewer uses, not just asserted on
+    // the report object the fixture happened to build.
+    expect(expandReport(readEmbeddedPayload(renderedHtml(report))!).tests[0]?.title).toBe('a › b \u2028 c');
   });
 
   it('never serialises a non-finite number', async () => {
@@ -1120,6 +1498,25 @@ describe('output surfaces', () => {
     expect(JSON.parse(fs.readFileSync(path.join(dir, 'slack.json'), 'utf8')).text).toContain('SHIP IT');
   });
 
+  it('carries the shard arithmetic into the v3 Markdown the reporter wrote', async () => {
+    // The HTML Shard cards and the v3 Markdown both render wall time, CPU,
+    // speedup and load spread. They are the same three functions in both
+    // documents, so this asserts the shipped file rather than the function —
+    // a second formula in either surface would show up here as two numbers.
+    await run([passing({ title: 'a', attempts: [{ status: 'passed', duration: 400 }] })], { workers: 2 });
+
+    const v3 = fs.readFileSync(path.join(dir, 'summary.v3.md'), 'utf8');
+    const report = writtenReport();
+
+    expect(v3).toContain('### Shards');
+    expect(v3).toContain('| Parallel speedup |');
+    expect(v3).toContain('| Load spread | 0.0% |');
+
+    // A single shard has nothing to spread, and the wall time is the run's own.
+    expect(report.shards).toHaveLength(1);
+    expect(v3).toContain(`| Total CPU (every shard) | ${formatDuration(report.stats.totalCpuMs)} |`);
+  });
+
   it('skips the HTML report entirely when it is disabled', async () => {
     const reporter = makeReporter({ htmlOutputFile: false });
 
@@ -1162,11 +1559,12 @@ describe('output surfaces', () => {
 
     expect(html).toContain(DATA_GLOBAL);
 
-    // The payload has to come back out of the script block as valid JSON —
-    // that is the contract the viewer's importer depends on.
-    const embedded = html.slice(html.indexOf(`var ${DATA_GLOBAL} = `) + `var ${DATA_GLOBAL} = `.length, html.lastIndexOf(';'));
+    // The payload has to come back out of the script block as a report the
+    // viewer can render — that is the contract the boot script depends on.
+    const embedded = readEmbeddedPayload(html);
 
-    expect(JSON.parse(embedded).tests[0].title).toBe('passes');
+    expect(embedded).toBeDefined();
+    expect(expandReport(embedded!).tests[0]?.title).toBe('passes');
   });
 });
 
@@ -1210,5 +1608,34 @@ describe('no sample data', () => {
     expect(report.stats.total).toBe(2);
     expect(report.stats.totalCpuMs).toBe(1_000);
     expect(report.tests.map((test) => test.title).sort()).toEqual(['a', 'b']);
+  });
+
+  it('never publishes the runner layout through a stack trace', async () => {
+    const cwd = process.cwd();
+    const report = await run([
+      passing({
+        title: 'fails deep in the tree',
+        outcome: 'unexpected',
+        attempts: [
+          {
+            status: 'failed',
+            duration: 10,
+            error: {
+              message: 'boom',
+              stack: `Error: boom\n    at f (${path.join(cwd, 'tests', 'a.spec.ts')}:12:5)`,
+            },
+          },
+        ],
+      }),
+    ]);
+
+    // `file`, `location.file` and the snippet were already relativised; the
+    // stack was the one opaque string that still named the machine. The report
+    // travels further than the runner that produced it.
+    const serialised = JSON.stringify(report);
+
+    expect(serialised).not.toContain(cwd);
+    expect(serialised).not.toContain(os.homedir());
+    expect(report.tests[0]?.errorStack).toContain('tests/a.spec.ts:12:5');
   });
 });

@@ -1,6 +1,6 @@
 import React, { useId, useMemo, useState } from 'react';
 
-import { formatDuration, formatPassRate1 } from './lib';
+import { computePassRate, formatDuration, formatFailedCount, formatPassRate1 } from './lib';
 import type { HistoryRun } from './data';
 
 /** A donut chart of the four result buckets. */
@@ -9,12 +9,19 @@ export function PassRateDonut({
   failed,
   flaky,
   skipped,
+  timedOut = 0,
   size = 132,
 }: {
   passed: number;
   failed: number;
   flaky: number;
   skipped: number;
+  /**
+   * How many of `failed` were timeouts. Drawn *inside* the failed slice rather
+   * than as a fifth one: a timeout is a kind of failure, and a separate slice
+   * would make the ring sum to more than the run's test count.
+   */
+  timedOut?: number;
   size?: number;
 }): React.ReactElement {
   const total = passed + failed + flaky + skipped;
@@ -45,8 +52,9 @@ export function PassRateDonut({
     });
   }, [passed, failed, flaky, skipped, total, circumference]);
 
-  const executed = passed + failed + flaky;
-  const rate = executed > 0 ? (passed / executed) * 100 : 100;
+  // The reporter's own formula, not a second one — a donut whose centre number
+  // disagreed with the KPI tile beside it would be worse than no centre number.
+  const rate = computePassRate(passed, failed, flaky, skipped);
 
   return (
     <div style={{ display: 'flex', alignItems: 'center', gap: 16 }}>
@@ -89,10 +97,10 @@ export function PassRateDonut({
       </svg>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
         {[
-          { label: 'Passed', value: passed, color: 'var(--passed)' },
-          { label: 'Failed', value: failed, color: 'var(--failed)' },
-          { label: 'Flaky', value: flaky, color: 'var(--flaky)' },
-          { label: 'Skipped', value: skipped, color: 'var(--skipped)' },
+          { label: 'Passed', value: `${passed}`, color: 'var(--passed)' },
+          { label: 'Failed', value: formatFailedCount(failed, timedOut), color: 'var(--failed)' },
+          { label: 'Flaky', value: `${flaky}`, color: 'var(--flaky)' },
+          { label: 'Skipped', value: `${skipped}`, color: 'var(--skipped)' },
         ].map((row) => (
           <div key={row.label} style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <span

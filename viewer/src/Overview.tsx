@@ -4,6 +4,7 @@ import { PassRateDonut, TrendChart } from './charts';
 import { Chip, CopyButton, Empty, Metric, SectionHeader } from './ui';
 import {
   formatDuration,
+  formatFailedCount,
   formatPassRate1,
   formatPassRateDelta,
   outcomeChip,
@@ -12,6 +13,7 @@ import {
   titleCase,
 } from './lib';
 import { buildAiPrompt } from './exports';
+import { formatPixelMismatch } from './metrics';
 import type { FailureCluster, SummaryReport, TestRecord } from './data';
 
 /**
@@ -81,6 +83,7 @@ export function RunIntegrityCard({ report }: { report: SummaryReport }): React.R
                   <th>Test</th>
                   <th>Project</th>
                   <th>Location</th>
+                  <th>State</th>
                   <th>Rerun</th>
                 </tr>
               </thead>
@@ -91,6 +94,15 @@ export function RunIntegrityCard({ report }: { report: SummaryReport }): React.R
                     <td>{test.project}</td>
                     <td className="mono">
                       {test.file}:{test.line}
+                    </td>
+                    <td>
+                      {/* The two states need different triage: an interrupted
+                          test was executing when the run died, so re-running it
+                          alone usually reproduces the failure; one that never
+                          started proves nothing about why the run stopped. */}
+                      <Chip tone={test.interrupted ? 'timeout' : 'skipped'}>
+                        {test.interrupted ? 'Interrupted' : 'Never started'}
+                      </Chip>
                     </td>
                     <td>
                       <CopyButton value={test.rerunCommand} label="Copy rerun" />
@@ -130,6 +142,8 @@ export function VerdictBanner({
 }): React.ReactElement {
   const { verdict, readiness, qualityGate, stats } = report;
   const safe = verdict.verdict === 'SHIP IT';
+  const unmutedClusterCount = clusters.filter((cluster) => !cluster.knownIssue?.muted).length;
+  const mutedClusterCount = clusters.length - unmutedClusterCount;
 
   return (
     <section
@@ -173,8 +187,9 @@ export function VerdictBanner({
           ) : null}
 
           <p className="t-meta num" style={{ margin: '12px 0 0' }}>
-            Pass rate {formatPassRate1(stats.passRate)} · {stats.passed} passed · {stats.failed} failed ·{' '}
-            {stats.flaky} flaky · {stats.skipped} skipped · {formatDuration(stats.durationMs)}
+            Pass rate {formatPassRate1(stats.passRate)} · {stats.passed} passed ·{' '}
+            {formatFailedCount(stats.failed, stats.timedOut)} · {stats.flaky} flaky · {stats.skipped} skipped ·{' '}
+            {formatDuration(stats.durationMs)}
           </p>
         </div>
 
@@ -314,8 +329,13 @@ export function VerdictBanner({
           </div>
 
           <p className="t-meta" style={{ margin: '12px 0 0' }}>
-            {clusters.filter((cluster) => !cluster.knownIssue?.muted).length} unmuted cluster(s) feed the
-            blocker and regression factors.
+            Both counts above are root causes, never executions: one fingerprint that broke twenty tests is one
+            deduction. {unmutedClusterCount} unmuted root cause
+            {unmutedClusterCount === 1 ? '' : 's'} in this run
+            {mutedClusterCount > 0
+              ? `, plus ${mutedClusterCount} muted known issue${mutedClusterCount === 1 ? '' : 's'} excluded from every deduction`
+              : ''}
+            .
           </p>
         </div>
       ) : null}
@@ -352,13 +372,7 @@ export function FingerprintCards({
         title="Root-Cause Fingerprints"
         subtitle={`${clusters.length} distinct root cause(s) across ${clusters.reduce((sum, cluster) => sum + cluster.count, 0)} failing execution(s).`}
       />
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fill, minmax(320px, 1fr))',
-          gap: 16,
-        }}
-      >
+      <div className="bento-2">
         {clusters.map((cluster) => {
           const muted = mutedOverrides[cluster.fingerprint] ?? cluster.knownIssue?.muted === true;
 
@@ -366,37 +380,50 @@ export function FingerprintCards({
             <article
               key={cluster.fingerprint}
               className="card-2"
-              style={{ padding: 14 }}
+              style={{ padding: 14, display: 'flex', flexDirection: 'column', justifyContent: 'space-between', gap: 12 }}
               data-testid={`cluster-${cluster.fingerprint}`}
             >
-              <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-                <span className="chip chip-accent mono" data-testid="cluster-fingerprint">
-                  {cluster.fingerprint}
-                </span>
-                <span className={severityChip(cluster.severity)}>{titleCase(cluster.severity)}</span>
-                <Chip>{cluster.category}</Chip>
-                <Chip tone={cluster.isNew ? 'failed' : 'skipped'}>{cluster.isNew ? 'NEW' : 'KNOWN'}</Chip>
-                {muted ? <Chip tone="skipped">Muted</Chip> : null}
+              <div>
+                <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
+                  <span className="chip chip-accent mono" data-testid="cluster-fingerprint">
+                    {cluster.fingerprint}
+                  </span>
+                  <span className={severityChip(cluster.severity)}>{titleCase(cluster.severity)}</span>
+                  <Chip>{cluster.category}</Chip>
+                  <Chip tone={cluster.isNew ? 'failed' : 'skipped'}>{cluster.isNew ? 'NEW' : 'KNOWN'}</Chip>
+                  {muted ? <Chip tone="skipped">Muted</Chip> : null}
+                </div>
+
+                <p
+                  className="t-body mono"
+                  style={{ margin: '10px 0 0', overflow: 'hidden', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical' }}
+                  title={cluster.signature}
+                >
+                  {cluster.signature}
+                </p>
+
+                <p className="t-meta" style={{ margin: '8px 0 0' }}>
+                  {cluster.count} execution(s) · {cluster.projects.join(', ')} · owner {cluster.owner}
+                  {cluster.firstSeenRun ? ` · first seen run #${cluster.firstSeenRun}` : ''}
+                </p>
+
+                <p className="t-meta mono" style={{ margin: '4px 0 0', wordBreak: 'break-all' }}>
+                  {cluster.files.join(', ')}
+                </p>
+
+                {cluster.pixelMismatch ? (
+                  <p
+                    className="t-meta num"
+                    style={{ margin: '4px 0 0' }}
+                    data-testid={`cluster-pixel-${cluster.fingerprint}`}
+                  >
+                    {formatPixelMismatch(cluster.pixelMismatch)}
+                    {cluster.pixelMismatchVaries ? ' · varies across members' : ''}
+                  </p>
+                ) : null}
               </div>
 
-              <p
-                className="t-body mono"
-                style={{ margin: '10px 0 0', overflow: 'hidden', display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical' }}
-                title={cluster.signature}
-              >
-                {cluster.signature}
-              </p>
-
-              <p className="t-meta" style={{ margin: '8px 0 0' }}>
-                {cluster.count} execution(s) · {cluster.projects.join(', ')} · owner {cluster.owner}
-                {cluster.firstSeenRun ? ` · first seen run #${cluster.firstSeenRun}` : ''}
-              </p>
-
-              <p className="t-meta mono" style={{ margin: '4px 0 0', wordBreak: 'break-all' }}>
-                {cluster.files.join(', ')}
-              </p>
-
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 12 }}>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                 <button type="button" className="btn" onClick={() => onOpenFailures(cluster.fingerprint)}>
                   Open failures
                 </button>
@@ -442,11 +469,42 @@ export function HistoryDiffStrip({
     );
   }
 
+  /*
+   * Each tile names the transition it counts, not just the noun. A run where
+   * `New Failures` and `Newly Fixed` are both large is a churn run, and a strip
+   * that said only "Failures" would leave a reader unable to tell whether the
+   * suite got better or worse. `Slower` states its own threshold for the same
+   * reason — "slower" against what, by how much?
+   */
   const tiles = [
-    { key: 'new', label: 'New Failures', value: diff.newFailures.length, tone: 'failed' as const },
-    { key: 'fixed', label: 'Newly Fixed', value: diff.newlyFixed.length, tone: 'passed' as const },
-    { key: 'still', label: 'Still Failing', value: diff.stillFailing.length, tone: 'timeout' as const },
-    { key: 'slower', label: 'Slower', value: diff.slower.length, tone: 'flaky' as const },
+    {
+      key: 'new',
+      label: `New failures vs #${diff.previousRunNumber ?? '—'}`,
+      hint: 'Tests that passed in the previous run and fail in this one.',
+      value: diff.newFailures.length,
+      tone: 'failed' as const,
+    },
+    {
+      key: 'fixed',
+      label: `Newly fixed vs #${diff.previousRunNumber ?? '—'}`,
+      hint: 'Tests that failed in the previous run and pass in this one.',
+      value: diff.newlyFixed.length,
+      tone: 'passed' as const,
+    },
+    {
+      key: 'still',
+      label: 'Still failing in both runs',
+      hint: 'Tests that failed in the previous run and fail again in this one.',
+      value: diff.stillFailing.length,
+      tone: 'timeout' as const,
+    },
+    {
+      key: 'slower',
+      label: 'Slower than 5-run median',
+      hint: 'At least 20% and at least 1s above the median duration of the last 5 runs.',
+      value: diff.slower.length,
+      tone: 'flaky' as const,
+    },
   ];
 
   return (
@@ -459,19 +517,14 @@ export function HistoryDiffStrip({
             : `Run #${report.context.runNumber}`
         }
       />
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(160px, 1fr))', gap: 12 }}>
+      <div className="bento-strip">
         {tiles.map((tile) => (
           <button
             key={tile.key}
             type="button"
-            className="card-2"
             onClick={() => onFilter(tile.key)}
-            style={{
-              padding: 14,
-              textAlign: 'left',
-              cursor: 'pointer',
-              border: '1px solid var(--border)',
-            }}
+            style={{ cursor: 'pointer' }}
+            title={tile.hint}
             data-testid={`diff-${tile.key}`}
           >
             <div className="t-meta">{tile.label}</div>
@@ -484,14 +537,14 @@ export function HistoryDiffStrip({
         {diff.flakier ? (
           <button
             type="button"
-            className="card-2"
             onClick={() => onFilter('flaky')}
-            style={{ padding: 14, textAlign: 'left', cursor: 'pointer', border: '1px solid var(--border)' }}
+            style={{ cursor: 'pointer' }}
+            title={`${diff.flakier.previous} flaky in run #${diff.flakier.previousRunNumber}, ${diff.flakier.current} flaky now.`}
             data-testid="diff-flakier"
           >
-            <div className="t-meta">Flakier</div>
+            <div className="t-meta">More flaky than #{diff.flakier.previousRunNumber}</div>
             <div className="num t-card" style={{ marginTop: 4, color: 'var(--flaky-text)' }}>
-              +{diff.flakier.delta} vs #{diff.flakier.previousRunNumber}
+              +{diff.flakier.delta} ({diff.flakier.previous} → {diff.flakier.current})
             </div>
           </button>
         ) : null}
@@ -511,21 +564,34 @@ export function KpiRow({ report }: { report: SummaryReport }): React.ReactElemen
         <Metric label="Pass rate" value={formatPassRate1(stats.passRate)} tone="accent" />
         <Metric label="Total" value={stats.total} />
         <Metric label="Passed" value={stats.passed} tone="passed" />
-        <Metric label="Failed" value={stats.failed} tone="failed" />
+        {/*
+          One tile, not two. A timeout is a kind of failure, so `stats.failed`
+          already includes it — a separate "Timed out" tile beside "Failed"
+          invites a reader to add them and double-count every timeout. The
+          sub-count is stated inside the same value instead.
+        */}
+        <Metric
+          label="Failed"
+          value={formatFailedCount(stats.failed, stats.timedOut)}
+          tone="failed"
+          hint="Every failing execution. Timed-out tests are a sub-count of this total, never an extra bucket."
+        />
         <Metric label="Flaky" value={stats.flaky} tone="flaky" />
         <Metric label="Skipped" value={stats.skipped} tone="skipped" />
-        <Metric label="Timed out" value={stats.timedOut} tone="timeout" />
-        <Metric label="Duration" value={formatDuration(stats.durationMs)} />
+        {/*
+          Wall time and P95 share one cell because they answer one question —
+          "how long does this suite cost?" — and reading them apart invites the
+          wrong conclusion. A wall time far above P95 means the suite is slow
+          because of *count* and setup, not because any single test is slow.
+        */}
+        <Metric
+          label="Wall / P95"
+          value={`${formatDuration(stats.durationMs)} / ${formatDuration(stats.p95DurationMs)}`}
+          hint="Wall time of the whole run, and the duration 95% of tests finish under."
+        />
       </div>
 
-      <div
-        style={{
-          display: 'grid',
-          gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))',
-          gap: 24,
-          marginTop: 24,
-        }}
-      >
+      <div className="bento-5-7" style={{ marginTop: 24 }}>
         <div>
           <div className="t-meta" style={{ marginBottom: 8 }}>
             Result distribution
@@ -535,6 +601,7 @@ export function KpiRow({ report }: { report: SummaryReport }): React.ReactElemen
             failed={stats.failed}
             flaky={stats.flaky}
             skipped={stats.skipped}
+            timedOut={stats.timedOut}
           />
         </div>
         <div>

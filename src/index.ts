@@ -16,9 +16,9 @@ import type {
 import {
   buildAttempt,
   buildRecord,
-  buildTestRerunCommand,
   collectConfig,
   relativePosix,
+  relativiseText,
   resolveProject,
   titleSegments,
   type AttachmentBudget,
@@ -26,6 +26,7 @@ import {
 } from './collector';
 import { formatSummary, formatV3Summary } from './formatter';
 import { readTemplate, renderHtml, writeHtml } from './html';
+import { rerunCommandFor } from './shared/paths';
 import {
   appendRun,
   buildHistoryRun,
@@ -53,13 +54,30 @@ import type {
   TestOutcome,
   TestRecord,
 } from './types';
-import { cleanErrorMessage, compileFailureCategories, resolveOptions, stripAnsi } from './utils';
+import { cleanErrorMessage, compileFailureCategories, MAX_GLOBAL_ERROR_LENGTH, resolveOptions, serializeKnownIssues, stripAnsi } from './utils';
 
 /** GitHub caps a job summary at 1 MiB; anything past it is silently dropped. */
 const GITHUB_STEP_SUMMARY_LIMIT = 1024 * 1024;
 
-/** How many characters of a run-level error are retained. */
-const MAX_GLOBAL_ERROR_LENGTH = 4_000;
+/**
+ * The CI runner this process is on, when one can be identified.
+ *
+ * The name is what makes a shard table readable: "shard 2 of 4 on GitHub
+ * Actions" says something a duration alone does not. An unrecognised CI is
+ * reported generically rather than guessed at.
+ */
+function resolveRunner(): string | undefined {
+  if (process.env.GITHUB_ACTIONS) return 'GitHub Actions';
+  if (process.env.GITLAB_CI) return 'GitLab CI';
+  if (process.env.CIRCLECI) return 'CircleCI';
+  if (process.env.BUILDKITE) return 'Buildkite';
+  if (process.env.TF_BUILD) return 'Azure Pipelines';
+  if (process.env.JENKINS_URL) return 'Jenkins';
+  if (process.env.TRAVIS) return 'Travis CI';
+  if (process.env.CI) return 'CI';
+
+  return undefined;
+}
 
 /**
  * `playwright-summary-reporter` — a zero-dependency Playwright reporter that
@@ -78,14 +96,19 @@ export default class PlaywrightSummaryReporter implements Reporter {
   private startTime = 0;
   /** Every test Playwright planned to run, keyed by `test.id`. */
   private readonly planned = new Map<string, TestCase>();
+  /** Ids of tests that reached `onTestBegin`, so an interrupted test is known. */
+  private readonly began = new Set<string>();
   /** Errors raised outside any test, redacted. */
   private readonly globalErrors: string[] = [];
+  /** The CI runner the process is on, when one can be identified. */
+  private readonly runner: string | undefined;
   private config: CollectedConfig | undefined;
   private budget: AttachmentBudget | undefined;
 
   constructor(options?: SummaryReporterOptions) {
     this.options = resolveOptions(options);
     this.customCategories = compileFailureCategories(this.options.failureCategories);
+    this.runner = resolveRunner();
   }
 
   onBegin(config: FullConfig, suite: Suite): void {
@@ -108,6 +131,29 @@ export default class PlaywrightSummaryReporter implements Reporter {
   }
 
   /**
+   * Records that a test has started.
+   *
+   * Playwright creates the result object here — before any step, attachment or
+   * error exists — so `onTestBegin` is the only hook that fires for a test that
+   * begins and is then killed mid-flight. Recording it is what lets the
+   * never-ran list distinguish a test that was interrupted while running from
+   * one that never reached a worker at all.
+   */
+  onTestBegin(test: TestCase, _result: TestResult): void {
+    this.began.add(test.id);
+  }
+
+  /**
+   * This reporter writes files; it never writes to stdout as a report.
+   *
+   * Returning `false` stops Playwright from reserving the terminal for this
+   * reporter and buffering the `list`/`line` reporters around it.
+   */
+  printsToStdio(): boolean {
+    return false;
+  }
+
+  /**
    * Captures an error Playwright raised outside any test.
    *
    * A run-level error means the suite never completed, so no amount of green
@@ -116,7 +162,7 @@ export default class PlaywrightSummaryReporter implements Reporter {
    */
   onError(error: TestError): void {
     const raw = error?.message ?? error?.stack ?? String(error ?? 'Unknown run-level error');
-    const cleaned = cleanErrorMessage(redactSecrets(stripAnsi(raw)), MAX_GLOBAL_ERROR_LENGTH);
+    const cleaned = cleanErrorMessage(relativiseText(redactSecrets(stripAnsi(raw))), MAX_GLOBAL_ERROR_LENGTH);
 
     if (cleaned.length > 0) {
       this.globalErrors.push(cleaned);
@@ -128,8 +174,11 @@ export default class PlaywrightSummaryReporter implements Reporter {
     // test that failed and then passed must still show its first failure, and
     // must be classified flaky rather than passed.
     const key = test.id;
-    const attempt = buildAttempt(result, this.budget ?? this.fallbackBudget());
     const attempts = this.attempts.get(key) ?? [];
+    // The attempt's position in the list, not `result.retry`: a blob import
+    // rebuilds attempts in event order, and the index is what the flattened
+    // attachment list has to point back at.
+    const attempt = buildAttempt(result, this.budget ?? this.fallbackBudget(), attempts.length);
 
     attempts.push(attempt);
     this.attempts.set(key, attempts);
@@ -144,6 +193,11 @@ export default class PlaywrightSummaryReporter implements Reporter {
         maxErrorLength: this.options.maxErrorLength,
         customCategories: this.customCategories,
         owners: this.options.owners,
+        ...(this.startTime > 0 ? { runStartMs: this.startTime } : {}),
+        ...(this.config?.shard
+          ? { shardIndex: this.config.shard.current, shardTotal: this.config.shard.total }
+          : {}),
+        ...(this.runner ? { runner: this.runner } : {}),
       }),
     );
   }
@@ -187,6 +241,7 @@ export default class PlaywrightSummaryReporter implements Reporter {
           ...(context.branch ? { branch: context.branch } : {}),
           ...(context.commit ? { commit: context.commit } : {}),
           ...(context.ci ? { ci: context.ci } : {}),
+          ...(this.runner ? { runner: this.runner } : {}),
           workers: this.config?.workers ?? 1,
           startedAt: new Date(this.startTime || Date.now()).toISOString(),
         },
@@ -225,6 +280,7 @@ export default class PlaywrightSummaryReporter implements Reporter {
           name: category.name,
           pattern: category.match.source,
         })),
+        knownIssues: serializeKnownIssues(this.options.knownIssues),
         theme: this.options.theme,
       },
       shards,
@@ -282,7 +338,8 @@ export default class PlaywrightSummaryReporter implements Reporter {
         project,
         file,
         line,
-        rerunCommand: buildTestRerunCommand(file, line, project),
+        interrupted: this.began.has(id),
+        rerunCommand: rerunCommandFor(file, line, project),
       });
     }
 
@@ -770,11 +827,15 @@ export {
 } from './shared/metrics';
 export { redactDeep, redactSecrets, redactUrl } from './shared/redact';
 export { normalizeSeverity, resolveTaxonomy } from './shared/taxonomy';
-export { quoteShellArg, testTarget, toPosix } from './shared/paths';
+export { quoteShellArg, rerunCommandFor, testTarget, toPosix } from './shared/paths';
+export { compactReport, expandReport, MAX_PREVIEW_CHARS } from './shared/compact';
 export { buildReport, buildClusters, buildTimeline, enrichTests } from './report';
 export { readHistory, writeHistory, mergeHistories, buildTestHistorySignal } from './history';
 export { readShardFragments, writeShardFragment, shardFileName } from './shards';
-export { readTemplate, renderHtml, serializeForScript, writeHtml } from './html';
+export type { ReadShardOptions, ShardFragment } from './shards';
+export { readBlobFragment, readBlobFragments } from './blob';
+export type { ReadBlobOptions } from './blob';
+export { readEmbeddedPayload, readTemplate, renderHtml, serializeForScript, writeHtml } from './html';
 export { buildPrComment } from './outputs/pr-comment';
 export { buildSlackPayload } from './outputs/slack';
 export type {

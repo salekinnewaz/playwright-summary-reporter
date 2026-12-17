@@ -101,58 +101,15 @@ export function solidPng(width: number, height: number, colour: Rgba): Buffer {
 /** The size every generated screenshot uses. */
 export const IMAGE_SIZE = { width: 320, height: 200 } as const;
 
-/** The baseline image the visual test expects. */
+/**
+ * The baseline the visual test compares against.
+ *
+ * A solid colour on purpose: it has no font, no antialiasing and no sub-pixel
+ * rendering, so the same PNG matches on every machine and every browser. A
+ * generated baseline is what lets a file-based demo run a *real*
+ * `toHaveScreenshot` — the pixel count, the expected/actual/diff triple and the
+ * error message then all come from Playwright rather than from this file.
+ */
 export function expectedImage(): Buffer {
   return solidPng(IMAGE_SIZE.width, IMAGE_SIZE.height, { r: 24, g: 104, b: 183 });
-}
-
-/** The image the app actually rendered — the left half is the wrong colour. */
-export function actualImage(): Buffer {
-  const { width, height } = IMAGE_SIZE;
-
-  return buildTwoTone(width, height, { r: 24, g: 104, b: 183 }, { r: 220, g: 38, b: 38 });
-}
-
-/** The rendered diff image, highlighting every pixel that changed. */
-export function diffImage(): Buffer {
-  const { width, height } = IMAGE_SIZE;
-
-  return buildTwoTone(width, height, { r: 9, g: 13, b: 18 }, { r: 239, g: 68, b: 68 });
-}
-
-/** Builds a PNG whose left half and right half carry different colours. */
-function buildTwoTone(width: number, height: number, left: Rgba, right: Rgba): Buffer {
-  const header = Buffer.alloc(13);
-
-  header.writeUInt32BE(width, 0);
-  header.writeUInt32BE(height, 4);
-  header[8] = 8;
-  header[9] = 6;
-
-  const stride = width * 4;
-  const raw = Buffer.alloc((stride + 1) * height);
-  const half = Math.floor(width / 2);
-
-  for (let y = 0; y < height; y += 1) {
-    const rowStart = y * (stride + 1);
-
-    raw[rowStart] = 0;
-
-    for (let x = 0; x < width; x += 1) {
-      const colour = x < half ? left : right;
-      const offset = rowStart + 1 + x * 4;
-
-      raw[offset] = colour.r;
-      raw[offset + 1] = colour.g;
-      raw[offset + 2] = colour.b;
-      raw[offset + 3] = colour.a ?? 255;
-    }
-  }
-
-  return Buffer.concat([
-    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    chunk('IHDR', header),
-    chunk('IDAT', zlib.deflateSync(raw)),
-    chunk('IEND', Buffer.alloc(0)),
-  ]);
 }

@@ -26,6 +26,8 @@
  *
  * `--accent-fill` exists for the same reason: white text on `--accent` is 3.68:1
  * in the dark theme, which passes for a fill but not for the label on it.
+ * `--accent-hover` is that fill's hover state — one name, because there is only
+ * ever one accent control to hover.
  */
 :root,
 [data-theme='dark'] {
@@ -41,7 +43,7 @@
   --accent: #3b82f6;
   --accent-text: #5a96f7;
   --accent-fill: #2563eb;
-  --accent-fill-hover: #1d4ed8;
+  --accent-hover: #1d4ed8;
   --passed: #22c55e;
   --passed-text: #22c55e;
   --failed: #ef4444;
@@ -72,7 +74,7 @@
   --accent: #2563eb;
   --accent-text: #2158d1;
   --accent-fill: #2563eb;
-  --accent-fill-hover: #1d4ed8;
+  --accent-hover: #1d4ed8;
   --passed: #15803d;
   --passed-text: #126f35;
   --failed: #dc2626;
@@ -227,6 +229,90 @@ main:focus {
 }
 
 /* -------------------------------------------------------------------------- */
+/* Overview bento                                                              */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * The Overview is five bands, not a stack of unrelated cards. Each band has a
+ * fixed column count so a card never stretches to fill a row it shares with
+ * nothing — the ragged `auto-fill` look is what makes a dashboard read as a
+ * list of widgets rather than one composed surface.
+ *
+ * Every band collapses to a single column below 1024px, which is the width at
+ * which a two-column bento stops having room for its content.
+ */
+
+.bento-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  align-items: stretch;
+}
+
+.bento-5-7 {
+  display: grid;
+  grid-template-columns: repeat(12, minmax(0, 1fr));
+  gap: 24px;
+  align-items: start;
+}
+
+.bento-5-7 > :first-child {
+  grid-column: span 5;
+}
+
+.bento-5-7 > :last-child {
+  grid-column: span 7;
+}
+
+/* A strip is a single card whose cells are separated by hairlines rather than
+   by gaps: the four history numbers are one figure, not four tiles.
+
+   The hairlines are the grid's own `gap` showing the container's border colour
+   through, so a cell gains a rule on whichever side it happens to land when the
+   strip wraps — no `nth-child` arithmetic that breaks the moment a fifth
+   (`flakier`) cell appears. */
+.bento-strip {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 1px;
+  background: var(--border);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.bento-strip > * {
+  background: var(--surface-2);
+  border: none;
+  border-radius: 0;
+  padding: 14px 16px;
+  min-width: 0;
+  text-align: left;
+  /* The cells are `<button>`s, so they inherit neither the body font nor the
+     body colour — a UA button is a smaller, greyer type than everything around
+     it, which would make the strip read as chrome rather than as content. */
+  font: inherit;
+  color: inherit;
+  transition: background 120ms ease;
+}
+
+.bento-strip > *:hover {
+  background: var(--surface-3);
+}
+
+@media (max-width: 1023px) {
+  .bento-2,
+  .bento-5-7 {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .bento-5-7 > :first-child,
+  .bento-5-7 > :last-child {
+    grid-column: auto;
+  }
+}
+
+/* -------------------------------------------------------------------------- */
 /* Controls                                                                    */
 /* -------------------------------------------------------------------------- */
 
@@ -261,8 +347,8 @@ main:focus {
 }
 
 .btn-primary:hover {
-  background: var(--accent-fill-hover);
-  border-color: var(--accent-fill-hover);
+  background: var(--accent-hover);
+  border-color: var(--accent-hover);
 }
 
 .btn-ghost {
@@ -440,6 +526,75 @@ table.data th.sticky-col {
 
 table.data tbody tr:hover .sticky-col {
   background: var(--surface-2);
+}
+
+/* -------------------------------------------------------------------------- */
+/* Virtualized Tests table                                                     */
+/* -------------------------------------------------------------------------- */
+
+/*
+ * A windowed table only works if every row is exactly as tall as the window
+ * arithmetic assumes, so `.vtable` pins the row height instead of letting the
+ * content size it. Cells are therefore single-line, and the two places that
+ * need more room are handled explicitly: the title ellipsises (the drawer shows
+ * it in full) and the owner wraps to two lines, which fits inside both the 44px
+ * and the 34px row.
+ */
+table.data.vtable th,
+table.data.vtable td {
+  padding: 0 12px;
+  vertical-align: middle;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+table.data.vtable td.vtable-spacer {
+  padding: 0;
+  border: none;
+}
+
+.vtable-test {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.vtable-title {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  text-align: left;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+}
+
+.vtable-loc {
+  flex: 0 0 auto;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.vtable-fp {
+  margin-left: 8px;
+}
+
+table.data.vtable td.vtable-owner {
+  white-space: normal;
+  overflow: hidden;
+  word-break: break-word;
+  font-size: 12px;
+  line-height: 1.3;
+}
+
+.vtable-slow {
+  margin-left: 8px;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -648,6 +803,21 @@ table.data tbody tr:hover .sticky-col {
   border: 1px dashed var(--border-strong);
 }
 
+/*
+ * Idle is drawn as an empty track rather than a hatch, so the three kinds of
+ * time in a lane read as three distinct textures: solid = a test ran, hatched =
+ * the worker was booting or tearing down, empty = nothing was happening.
+ */
+.gantt-seg-idle {
+  background: transparent;
+  border: 1px solid var(--border);
+}
+
+.swatch-idle {
+  background: transparent;
+  border: 1px solid var(--border-strong);
+}
+
 /* -------------------------------------------------------------------------- */
 /* Sparks                                                                      */
 /* -------------------------------------------------------------------------- */
@@ -663,6 +833,25 @@ table.data tbody tr:hover .sticky-col {
   width: 4px;
   height: 12px;
   border-radius: 2px;
+  background: var(--surface-3);
+}
+
+/*
+ * The 7-run history in the Tests table is a row of dots rather than bars: the
+ * table is dense enough that a bar chart in a 96px column reads as noise, and a
+ * dot is legible at 8px where a 4px bar is not.
+ */
+.dots {
+  display: inline-flex;
+  gap: 3px;
+  align-items: center;
+}
+
+.dots i {
+  display: block;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
   background: var(--surface-3);
 }
 
@@ -794,7 +983,7 @@ table.data tbody tr:hover .sticky-col {
     --accent: #2563eb;
     --accent-text: #225cdb;
     --accent-fill: #2563eb;
-    --accent-fill-hover: #1d4ed8;
+    --accent-hover: #1d4ed8;
   }
 
   body {

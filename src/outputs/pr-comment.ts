@@ -1,4 +1,4 @@
-import { formatDuration, formatPassRate1, formatPassRateDelta } from '../shared/metrics';
+import { formatDuration, formatFailedCount, formatPassRate1, formatPassRateDelta } from '../shared/metrics';
 import type { SummaryReport } from '../types';
 import { escapeMarkdown } from '../utils';
 
@@ -47,7 +47,7 @@ export function buildPrComment(report: SummaryReport): string {
   }
 
   lines.push(`| Passed | **${stats.passed}** |`);
-  lines.push(`| Failed | **${stats.failed}** |`);
+  lines.push(`| Failed | **${formatFailedCount(stats.failed, stats.timedOut)}** |`);
   lines.push(`| Flaky | **${stats.flaky}** |`);
   lines.push(`| Skipped | **${stats.skipped}** |`);
   lines.push(`| Duration | **${formatDuration(stats.durationMs)}** |`);

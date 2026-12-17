@@ -1,3 +1,7 @@
+import type { PixelMismatch } from './shared/pixel-diff';
+
+export type { PixelMismatch };
+
 /**
  * Options accepted by the `playwright-summary-reporter` reporter.
  *
@@ -63,11 +67,27 @@ export interface SummaryReporterOptions {
   maxTotalInlineBytes?: number;
   /** Quality-gate thresholds. */
   qualityGate?: {
+    /**
+     * Maximum tolerated *unmuted blocker root causes*, counted by cluster.
+     * Default `0`.
+     */
+    maxBlockerClusters?: number;
+    /** Pre-v3 spelling of `maxBlockerClusters`. Still accepted; the new name wins. */
     maxBlockerFailures?: number;
     minPassRate?: number;
     maxFlakyTests?: number;
     maxFlakyRate?: number;
+    /** v3 name for a cap on failed executions. */
+    maxFailed?: number;
+    /** Pre-v3 name for the same cap. Still accepted. */
     maxFailedTests?: number;
+    /** Optional cap on the wall time of the whole run, in milliseconds. */
+    maxDurationMs?: number;
+    /**
+     * Optional severity at which an unmuted root cause fails the gate on its
+     * own, regardless of `maxBlockerClusters`.
+     */
+    failOnBlockerSeverity?: Severity;
     failBuildOnBreach?: boolean;
   };
   /**
@@ -80,10 +100,11 @@ export interface SummaryReporterOptions {
   /** Path to write the Slack Block Kit JSON payload. Disabled when unset. */
   slackPayloadFile?: string;
   /**
-   * Known issues keyed by failure fingerprint. `muted: true` keeps a cluster
-   * out of the release verdict and the quality gate while still surfacing it.
+   * Known issues, either keyed by failure fingerprint or as a list that can
+   * match on a `pattern` instead. `muted: true` keeps a cluster out of the
+   * release verdict and the quality gate while still surfacing it.
    */
-  knownIssues?: Record<string, { issueId?: string; issueUrl?: string; muted?: boolean; owner?: string }>;
+  knownIssues?: KnownIssuesInput;
   /** Owner fallback patterns: owner name -> case-insensitive title substrings. */
   owners?: Record<string, string[]>;
   /** Number of runs retained in the history file. Default: `20`. */
@@ -122,19 +143,25 @@ export type MarkdownSummaryOptions = SummaryReporterOptions;
 /** Fully resolved options — every field has a concrete value. */
 export type ResolvedOptions = Omit<
   Required<SummaryReporterOptions>,
-  'prCommentFile' | 'slackPayloadFile' | 'qualityGate' | 'historyDir' | 'html' | 'theme'
+  'prCommentFile' | 'slackPayloadFile' | 'qualityGate' | 'historyDir' | 'html' | 'theme' | 'knownIssues'
 > & {
   prCommentFile?: string;
   slackPayloadFile?: string;
-  /** Resolved gate thresholds — `maxBlockerFailures` and `minPassRate` always set. */
+  /** Resolved gate thresholds — `maxBlockerClusters` and `minPassRate` always set. */
   qualityGate: {
-    maxBlockerFailures: number;
+    maxBlockerClusters: number;
     minPassRate: number;
     maxFlakyTests?: number;
     maxFlakyRate?: number;
+    /** v3 name for `maxFailedTests`. Only one of the two is ever set. */
+    maxFailed?: number;
     maxFailedTests?: number;
+    maxDurationMs?: number;
+    failOnBlockerSeverity?: Severity;
     failBuildOnBreach?: boolean;
   };
+  /** Resolved known issues, normalised to the list form. */
+  knownIssues: KnownIssueEntry[];
   /** Resolved history directory, or `''` when none was configured. */
   historyDir: string;
   /** Resolved HTML options. */
@@ -194,6 +221,47 @@ export interface FailureCategoryMeta {
   /** Human readable label, e.g. `'Assertion'`. */
   label: string;
 }
+
+/**
+ * One known issue, as declared in the `knownIssues` option.
+ *
+ * A cluster is matched by `fingerprint` when one is given, and otherwise by
+ * `pattern` against the cluster's signature and its raw error. `pattern` is what
+ * lets a team declare a known issue *before* the fingerprint exists — the
+ * fingerprint is a hash of the normalised error, which nobody can predict.
+ */
+export interface KnownIssueEntry {
+  /** Exact `FP-XXXX` fingerprint to match. Wins over `pattern`. */
+  fingerprint?: string;
+  /** Pattern matched against the cluster signature and its raw error. */
+  pattern?: RegExp | string;
+  issueId?: string;
+  issueUrl?: string;
+  /** Human readable summary, shown beside the fingerprint. */
+  title?: string;
+  /** Keeps the cluster out of the release verdict, the gate and the readiness score. */
+  muted?: boolean;
+  owner?: string;
+}
+
+/**
+ * The `knownIssues` option.
+ *
+ * The record form is keyed by fingerprint and predates pattern matching; it is
+ * still supported so an existing v2.1.2 configuration keeps working unchanged.
+ */
+export type KnownIssuesInput = Record<string, KnownIssueEntry> | KnownIssueEntry[];
+
+/**
+ * A known issue as it survives `JSON.stringify`.
+ *
+ * A `RegExp` serialises to `{}`, so a shard fragment has to carry the pattern's
+ * `source` and `flags` rather than the compiled object. The merge recompiles it
+ * with `normalizeKnownIssues`, which is the same path a live reporter takes.
+ */
+export type SerializedKnownIssue = Omit<KnownIssueEntry, 'pattern'> & {
+  pattern?: { source: string; flags: string };
+};
 
 /** How seriously a failure should be treated. */
 export type Severity = 'blocker' | 'critical' | 'normal' | 'minor' | 'trivial';
@@ -256,18 +324,50 @@ export interface TestRecord {
   testId: string;
   /** Project-qualified title, unique within a run. */
   fullTitle: string;
-  /** Zero-based Playwright worker index. */
+  /**
+   * Zero-based worker **slot** this test ran in — Playwright's
+   * `parallelIndex`, not its `workerIndex`.
+   *
+   * The slot is what identifies a Gantt lane: it is bounded by `workers` and
+   * reused when a slot's process is replaced. `workerIndex` counts every worker
+   * process ever created, so a run that restarted its workers would otherwise
+   * draw one lane per restart and report a parallelism the run never had.
+   */
   workerIndex: number;
-  /** Worker process id, when the reporter could resolve it. */
-  workerPid?: number;
+  /**
+   * The worker process that ran this test — Playwright's `workerIndex`.
+   *
+   * Kept because it is the only way to tell that one slot ran several worker
+   * lifetimes: two tests sharing a slot with different process indices are a
+   * restarted worker, which is one lane, not two.
+   */
+  workerProcessIndex?: number;
   /** `Date.now()` when the first attempt started. */
   startTime: number;
+  /** Milliseconds from the start of the run to this test's first attempt. */
+  startTimeOffsetMs?: number;
   /** Wall-clock duration of every attempt, summed. */
   totalDurationMs: number;
   /** Per-attempt detail, oldest first. */
   attempts: TestAttempt[];
   /** Raw error stack, ANSI-stripped and redacted. */
   errorStack?: string;
+  /**
+   * Every error Playwright raised for this test, not just the first.
+   *
+   * A test can fail twice in one run — a `beforeEach` hook and the body, or a
+   * soft assertion that collected several problems — and showing only
+   * `result.error` hides the second half of the diagnosis.
+   */
+  errors?: TestErrorDetail[];
+  /** 1-based shard index this test ran in. Only set on a sharded run. */
+  shardIndex?: number;
+  /** How many shards the run was split into. Only set on a sharded run. */
+  shardTotal?: number;
+  /** CI runner the shard executed on, when it could be resolved. */
+  runner?: string;
+  /** Column of the test declaration, beside `line`. */
+  column?: number;
   /** The `expected` half of an assertion diff, when parseable. */
   errorExpected?: string;
   /** The `received` half of an assertion diff, when parseable. */
@@ -281,6 +381,15 @@ export interface TestRecord {
   attachments: Attachment[];
   /** Expected/actual/diff triple, when the test attached one. */
   visualDiff?: { expected?: Attachment; actual?: Attachment; diff?: Attachment };
+  /**
+   * The pixel mismatch `toHaveScreenshot` reported, parsed once at collection.
+   *
+   * Every surface — the drawer, the attachments tab, the cluster card and the
+   * Markdown — renders this value through `formatPixelMismatch`, so a reviewer
+   * comparing the cluster table to the drawer is reading one number rather than
+   * two regexes' opinions of one.
+   */
+  pixelMismatch?: PixelMismatch;
   /** Network requests observed during the test. */
   network: NetworkEntry[];
   /** Playwright tags (`@smoke`, `@severity:blocker`, …). */
@@ -301,6 +410,32 @@ export interface TestRecord {
   rerunCommand: string;
   /** Per-test history signal derived from `.playwright-history.json`. */
   history?: TestHistorySignal;
+  /**
+   * True when this record's detail was dropped by the payload compactor.
+   *
+   * The compactor removes steps, console output, network and attachments from a
+   * test that passed or was skipped, because nothing in triage can reach them.
+   * Without this marker the drawer would read an empty array as "this test
+   * attached no files" — a claim about the run that is simply false. The marker
+   * is what lets the UI say "not carried in this report" instead.
+   */
+  detailTrimmed?: boolean;
+}
+
+/** One error Playwright reported for a test, normalised for display. */
+export interface TestErrorDetail {
+  /** ANSI-stripped, redacted and whitespace-collapsed message. */
+  message: string;
+  /** ANSI-stripped and redacted stack, when Playwright supplied one. */
+  stack?: string;
+  /** The `expected` half of an assertion diff, when parseable. */
+  expected?: string;
+  /** The `received` half of an assertion diff, when parseable. */
+  received?: string;
+  /** Where the error points, when Playwright supplied a location. */
+  location?: { file: string; line: number; column?: number };
+  /** ±3 source lines around `location`. */
+  snippet?: SourceSnippet;
 }
 
 /** One execution attempt of a test. */
@@ -310,6 +445,8 @@ export interface TestAttempt {
   durationMs: number;
   startTime: number;
   error?: string;
+  /** Every error this attempt produced, oldest first. */
+  errors?: TestErrorDetail[];
   steps: TestStep[];
   /** Attachments produced by this attempt only. */
   attachments: Attachment[];
@@ -323,7 +460,12 @@ export interface Attachment {
   kind: 'text' | 'image' | 'video' | 'trace' | 'binary' | 'omitted' | 'absent';
   /** Bytes on disk, when known. */
   sizeBytes?: number;
-  /** UTF-8 preview for text, a data URL for inlined images. Redacted. */
+  /**
+   * UTF-8 preview for text, a data URL for an inlined image, video or trace.
+   *
+   * Redacted, and capped by the wire format with an explicit `truncated` marker
+   * so a cut log is never mistaken for a complete one.
+   */
   preview?: string;
   /** POSIX path relative to the HTML output directory. */
   path?: string;
@@ -331,6 +473,66 @@ export interface Attachment {
   sizeLabel: string;
   /** Why the content is missing. */
   note?: string;
+  /** True when `preview` was cut at the wire-format text cap. */
+  truncated?: boolean;
+  /**
+   * The attempt whose steps order a video's chapters.
+   *
+   * A video is a recording of one attempt, so its chapters are that attempt's
+   * steps and nobody else's. Storing the index rather than a copy of the step
+   * tree keeps the wire format from carrying the same steps twice, and keeps
+   * the viewer reading one source of truth.
+   */
+  attemptIndex?: number;
+}
+
+/**
+ * The report as it travels inside the HTML file.
+ *
+ * A 10,000-test run is 21MB of JSON, which is a file nobody opens. The wire
+ * format is therefore a lossy *transport* of {@link SummaryReport}, never a
+ * second source of truth: everything dropped here is either recomputed from
+ * what survives or is detail no reader can reach on a passing test. The viewer
+ * expands it back into a `SummaryReport` before anything renders, so no
+ * component ever sees this shape.
+ */
+export interface WireReport extends Omit<SummaryReport, 'tests' | 'diff' | 'clusters' | 'timeline'> {
+  /** Marks the payload as compacted. Absent on a plain v3 payload. */
+  compact: 1;
+  /** Every distinct attachment, referenced by index from every attempt. */
+  attachments: Attachment[];
+  tests: WireTestRecord[];
+  diff: Omit<HistoryDiff, 'newFailures' | 'stillFailing' | 'newlyFixed' | 'slower'> & {
+    newFailures: string[];
+    stillFailing: string[];
+    newlyFixed: string[];
+    slower: string[];
+  };
+  clusters: Omit<FailureCluster, 'titles'>[];
+  timeline: WireTimelineLane[];
+}
+
+/**
+ * A test record on the wire.
+ *
+ * `fullTitle` and `rerunCommand` are omitted because both are pure functions of
+ * `project`, `title`, `file` and `line`, which survive. The viewer rebuilds
+ * them through the same helpers the reporter used, so there is no second
+ * definition to drift and no transport cost — they were 657KB of a 10,000-test
+ * payload.
+ */
+export type WireTestRecord = Omit<
+  TestRecord,
+  'attachments' | 'attempts' | 'fullTitle' | 'rerunCommand'
+> & {
+  /** Indices into {@link WireReport.attachments}. */
+  attachments: number[];
+  attempts: (Omit<TestAttempt, 'attachments'> & { attachments: number[] })[];
+};
+
+/** A timeline lane whose test segments carry no duplicated title. */
+export interface WireTimelineLane extends Omit<TimelineLane, 'segments'> {
+  segments: TimelineSegment[];
 }
 
 /** A network request recorded for a test. */
@@ -417,20 +619,33 @@ export interface FailureCluster {
   files: string[];
   severity: Severity;
   owner: string;
-  knownIssue?: { issueId?: string; issueUrl?: string; muted?: boolean; owner?: string };
+  knownIssue?: ClusterKnownIssue;
   /** True when no previous run contained this fingerprint. */
   isNew: boolean;
   /** The first run number this fingerprint was seen in. */
   firstSeenRun?: number;
   /** Exact per-project rerun command for every test in the cluster. */
   rerunCommand: string;
+  /**
+   * The pixel mismatch behind a visual root cause, taken from the same member
+   * whose error is the cluster's sample — so the number on the card is the
+   * number beside the error it is displayed with.
+   *
+   * `undefined` for a cluster that is not a visual regression, and for a visual
+   * cluster whose members disagreed: a root cause that produced two different
+   * pixel counts is two regressions wearing one fingerprint, and averaging them
+   * would print a count no test ever reported.
+   */
+  pixelMismatch?: PixelMismatch;
+  /** True when the members disagreed on the pixel count, so the card can say so. */
+  pixelMismatchVaries?: boolean;
   /** Stable deep link into the HTML report. */
   deepLink: string;
 }
 
 /** A single bar inside a worker lane. */
 export interface TimelineSegment {
-  kind: 'test' | 'setup-teardown';
+  kind: 'test' | 'setup-teardown' | 'idle';
   testId?: string;
   label: string;
   startOffsetMs: number;
@@ -440,15 +655,37 @@ export interface TimelineSegment {
 
 /** One worker's lane in the Worker Timeline Gantt. */
 export interface TimelineLane {
+  /**
+   * The worker **slot** this lane is — `result.parallelIndex`, not
+   * `result.workerIndex`.
+   *
+   * Playwright's `workerIndex` is a process counter that increments for every
+   * worker process ever created, so a two-worker run that restarted its workers
+   * twelve times reports fourteen distinct indices and would draw fourteen
+   * lanes for two workers. `parallelIndex` is the slot in the pool: it is
+   * bounded by `workers`, reused when a slot's process is replaced, and
+   * guaranteed unique among workers running at the same time. It is the only
+   * field that identifies a lane.
+   */
   workerIndex: number;
-  workerPid?: number;
+  /** 1-based shard this lane ran in. */
   shardIndex: number;
+  /**
+   * How many worker processes this slot ran over the run.
+   *
+   * `1` for a slot whose process was never replaced. A higher count means the
+   * lane is several worker lifetimes drawn on one row — a restarted worker, not
+   * a second lane.
+   */
+  restarts: number;
   /** Milliseconds from the start of the run. */
   startOffsetMs: number;
   durationMs: number;
   testsMs: number;
-  /** Hatched segment: worker boot + teardown, reconciling tests to wall time. */
+  /** Hatched segment: worker boot + teardown, capped so it never dominates a lane. */
   setupTeardownMs: number;
+  /** Unaccounted time between tests and at the tail of the lane. */
+  idleMs: number;
   segments: TimelineSegment[];
 }
 
@@ -467,6 +704,8 @@ export interface ShardSummary {
     branch?: string;
     commit?: string;
     ci?: string;
+    /** The CI runner the shard executed on, e.g. `GitHub Actions`. */
+    runner?: string;
     workers: number;
     startedAt: string;
   };
@@ -621,6 +860,8 @@ export interface SummaryReport {
     wallTimeMs: number;
     /** Sum of every attempt's duration — the CPU time the shards bought. */
     totalCpuMs: number;
+    /** 95th-percentile test duration, in milliseconds. `0` when unknown. */
+    p95DurationMs: number;
   };
   tests: TestRecord[];
   projects: ProjectStats[];
@@ -657,6 +898,8 @@ export interface SummaryReport {
     collapsibleDetails: boolean;
     qualityGate: QualityGateThresholdsData;
     failureCategories: { name: string; pattern: string }[];
+    /** The resolved known issues, so a merged shard can re-apply them. */
+    knownIssues: SerializedKnownIssue[];
     theme: 'dark' | 'light' | 'auto';
   };
 }
@@ -668,6 +911,15 @@ export interface NotRunTest {
   project: string;
   file: string;
   line: number;
+  /**
+   * Whether the test reached a worker before the run stopped.
+   *
+   * The two cases need different triage. An `interrupted` test was executing
+   * when the run died, so re-running it alone usually reproduces the failure. A
+   * test that never started was simply never reached, so re-running it proves
+   * nothing about why the run stopped.
+   */
+  interrupted: boolean;
   /** Copy-ready rerun command for this single test. */
   rerunCommand: string;
 }
@@ -698,12 +950,28 @@ export interface QualityGateData {
 
 /** Serialisable gate thresholds. */
 export interface QualityGateThresholdsData {
-  maxBlockerFailures: number;
+  /** Maximum tolerated unmuted blocker root causes, counted by cluster. */
+  maxBlockerClusters: number;
+  /** Pre-v3 spelling of `maxBlockerClusters`. Kept so an old payload still loads. */
+  maxBlockerFailures?: number;
   minPassRate: number;
   maxFlakyTests?: number;
   maxFlakyRate?: number;
+  /** v3 name for `maxFailedTests`. `maxFailedTests` wins when both are set. */
+  maxFailed?: number;
   maxFailedTests?: number;
+  maxDurationMs?: number;
+  failOnBlockerSeverity?: Severity;
   failBuildOnBreach?: boolean;
+}
+
+/** The resolved known-issue shape carried on a cluster. */
+export interface ClusterKnownIssue {
+  issueId?: string;
+  issueUrl?: string;
+  title?: string;
+  muted?: boolean;
+  owner?: string;
 }
 
 /** Everything the v2 Markdown formatter needs to render a report. */

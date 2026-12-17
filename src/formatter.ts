@@ -5,7 +5,15 @@ import type {
   SummaryReport,
   TestRecord,
 } from './types';
-import { formatPassRate1, formatPassRateDelta, isFailureOutcome } from './shared/metrics';
+import {
+  computeLoadSpread,
+  computeShardSpeedup,
+  formatFailedCount,
+  formatPassRate1,
+  formatPassRateDelta,
+  isFailureOutcome,
+} from './shared/metrics';
+import { formatPixelMismatch } from './shared/pixel-diff';
 import { testTarget } from './shared/paths';
 import {
   buildDurationBar,
@@ -550,8 +558,13 @@ export function formatV3Summary(report: SummaryReport): string {
     sections.push(`### Not run (${report.notRunTests.length})`);
     sections.push('');
     sections.push(table(
-      ['Test', 'Project', 'Location'],
-      report.notRunTests.map((test) => [cell(test.title), cell(test.project), cell(`${test.file}:${test.line}`)]),
+      ['Test', 'Project', 'Location', 'State'],
+      report.notRunTests.map((test) => [
+        cell(test.title),
+        cell(test.project),
+        cell(`${test.file}:${test.line}`),
+        cell(test.interrupted ? 'Interrupted' : 'Never started'),
+      ]),
     ));
     sections.push('');
   }
@@ -585,7 +598,7 @@ export function formatV3Summary(report: SummaryReport): string {
     sections.push('### Failure Clusters');
     sections.push('');
     sections.push(table(
-      ['Fingerprint', 'Category', 'Severity', 'Owner', 'Tests', 'State', 'Signature'],
+      ['Fingerprint', 'Category', 'Severity', 'Owner', 'Tests', 'State', 'Pixels', 'Signature'],
       clusters.map((cluster) => [
         `\`${cluster.fingerprint}\``,
         cell(cluster.category),
@@ -593,6 +606,13 @@ export function formatV3Summary(report: SummaryReport): string {
         cell(cluster.owner),
         String(cluster.count),
         cluster.knownIssue?.muted ? 'Muted' : cluster.isNew ? 'New' : 'Known',
+        // The same string the drawer and the cluster card render, so a reviewer
+        // comparing the Markdown to the HTML is reading one measurement. An
+        // em dash rather than an empty cell, because "no pixel count" and
+        // "zero differing pixels" are different claims.
+        cluster.pixelMismatch
+          ? `${formatPixelMismatch(cluster.pixelMismatch)}${cluster.pixelMismatchVaries ? ' (varies)' : ''}`
+          : '—',
         cell(cluster.signature.slice(0, 120)),
       ]),
     ));
@@ -605,14 +625,22 @@ export function formatV3Summary(report: SummaryReport): string {
   if (!diff.available) {
     sections.push('_No previous run to diff against._');
   } else {
+    // Every row names the transition it counts. A run where new failures and
+    // newly fixed are both large is a churn run, and a row labelled only
+    // "Failures" cannot tell a reader whether the suite got better or worse.
     sections.push(table(
       ['Signal', 'Count'],
       [
-        ['New failures', String(diff.newFailures.length)],
-        ['Newly fixed', String(diff.newlyFixed.length)],
-        ['Still failing', String(diff.stillFailing.length)],
-        ['Slower', String(diff.slower.length)],
-        ...(diff.flakier ? [[`Flakier +${diff.flakier.delta} vs #${diff.flakier.previousRunNumber}`, String(diff.flakier.current)]] : []),
+        [`New failures vs #${diff.previousRunNumber ?? '—'}`, String(diff.newFailures.length)],
+        [`Newly fixed vs #${diff.previousRunNumber ?? '—'}`, String(diff.newlyFixed.length)],
+        ['Still failing in both runs', String(diff.stillFailing.length)],
+        ['Slower than 5-run median', String(diff.slower.length)],
+        ...(diff.flakier
+          ? [[
+              `More flaky than #${diff.flakier.previousRunNumber} (+${diff.flakier.delta}, ${diff.flakier.previous} → ${diff.flakier.current})`,
+              String(diff.flakier.current),
+            ]]
+          : []),
       ],
     ));
 
@@ -674,6 +702,24 @@ export function formatV3Summary(report: SummaryReport): string {
       ]),
     ));
     sections.push('');
+
+    // The same three numbers the HTML Shard cards render, from the same three
+    // functions, so the Markdown a reviewer pastes into a ticket is one
+    // measurement rather than a second one computed by a second rule.
+    const maxShardMs = report.shards.reduce((highest, shard) => Math.max(highest, shard.durationMs), 0);
+    const speedup = computeShardSpeedup(report.stats.totalCpuMs, report.stats.wallTimeMs, maxShardMs);
+    const loadSpread = computeLoadSpread(report.shards.map((shard) => shard.totalTests));
+
+    sections.push(table(
+      ['Measure', 'Value'],
+      [
+        ['Wall time (longest shard)', formatDuration(speedup.safeWallMs)],
+        ['Total CPU (every shard)', formatDuration(speedup.totalCpuMs)],
+        ['Parallel speedup', speedup.speedup],
+        ['Load spread', `${loadSpread.toFixed(1)}%`],
+      ],
+    ));
+    sections.push('');
   }
 
   sections.push(FOOTER);
@@ -690,7 +736,7 @@ function renderV3Kpis(report: SummaryReport): string {
     [
       ['Pass Rate', `**${formatPassRate1(stats.passRate)}**`],
       ['Passed', `**${stats.passed}**`],
-      ['Failed', `**${stats.failed}**`],
+      ['Failed', `**${formatFailedCount(stats.failed, stats.timedOut)}**`],
       ['Flaky', `**${stats.flaky}**`],
       ['Skipped', `**${stats.skipped}**`],
       ...(stats.notRun > 0 ? [['Not run', `**${stats.notRun}**`]] : []),
